@@ -1,9 +1,11 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from local_port_manager import PortRegistry, build_port_report
+from local_port_manager import PortRegistry, _read_process_paths, build_port_report, scan_listening_ports
 
 
 class PortRegistryTests(unittest.TestCase):
@@ -202,6 +204,79 @@ class PortRegistryTests(unittest.TestCase):
         self.assertEqual(report["ports"][0]["status"], "conflict")
         self.assertEqual(len(report["ports"][0]["listeners"]), 2)
         self.assertEqual(report["summary"]["conflicts"], 1)
+
+    def test_port_report_reuses_ownership_lookup_for_repeated_listener_path(self):
+        project_path = Path(self.temp_dir.name) / "owned-project"
+        project_path.mkdir()
+        self.registry.register("owned", [8004], path=str(project_path))
+        listeners = [
+            {"port": 8004, "protocol": "tcp", "pid": 41, "process": "node", "path": str(project_path)},
+            {"port": 8004, "protocol": "tcp", "pid": 42, "process": "node", "path": str(project_path)},
+        ]
+
+        with patch("local_port_manager._listener_matches_project", side_effect=[True, False]) as matches:
+            report = build_port_report(self.registry, listeners=listeners)
+            matches.assert_called_once_with(str(project_path), str(project_path.resolve()))
+            next_report = build_port_report(self.registry, listeners=listeners)
+            self.assertEqual(matches.call_count, 2)
+        self.assertEqual(report["ports"][0]["status"], "listening")
+        self.assertEqual(next_report["ports"][0]["ownership"], "mismatch")
+
+    def test_listener_scan_batches_process_working_directory_lookup(self):
+        listener_output = (
+            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "python 100 user 3u IPv4 0x 0t0 TCP 127.0.0.1:8000 (LISTEN)\n"
+            "python 100 user 4u IPv6 0x 0t0 TCP *:8000 (LISTEN)\n"
+            "node 200 user 3u IPv4 0x 0t0 TCP *:9000 (LISTEN)\n"
+            "node 300 user 3u IPv4 0x 0t0 TCP *:9001 (LISTEN)\n"
+        )
+        cwd_output = (
+            "p200\0\nfcwd\0n/tmp/另一个 project\0\n"
+            "p100\0\nfcwd\0n/tmp/project\0\n"
+        ).encode()
+        responses = [
+            subprocess.CompletedProcess([], 0, listener_output, ""),
+            subprocess.CompletedProcess([], 1, cwd_output, b""),
+        ]
+
+        with patch("local_port_manager.subprocess.run", side_effect=responses) as run, \
+                patch("local_port_manager.enrich_listeners_with_containers", side_effect=lambda rows: rows), \
+                patch("local_port_manager.enrich_listeners_with_projects", side_effect=lambda rows: rows):
+            listeners = scan_listening_ports()
+
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[1].args[0], [
+            "lsof", "-nP", "-a", "-d", "cwd", "-p", "100,200,300", "-F0pfn",
+        ])
+        self.assertEqual(
+            [(item["pid"], item.get("path")) for item in listeners],
+            [(100, "/tmp/project"), (100, "/tmp/project"), (200, "/tmp/另一个 project"), (300, None)],
+        )
+
+    def test_cwd_lookup_keeps_batches_independent_on_timeout(self):
+        responses = [
+            subprocess.TimeoutExpired("lsof", 2, output=b"p1\0\nfcwd\0n/partial\0\n"),
+            subprocess.CompletedProcess([], 0, b"p1\0\nfcwd\0n/other\0\np129\0\nfcwd\0n/ok\0\n"),
+        ]
+        with patch("local_port_manager.subprocess.run", side_effect=responses) as run:
+            self.assertEqual(_read_process_paths(set()), {})
+            self.assertEqual(_read_process_paths(set(range(1, 130))), {129: "/ok"})
+        batches = [call.args[0][-2].split(",") for call in run.call_args_list]
+        self.assertEqual(batches, [list(map(str, range(1, 129))), ["129"]])
+
+    def test_cwd_lookup_rejects_failed_or_incomplete_records(self):
+        output = (
+            b"p1\0\nfcwd\0n(unavailable)\0\np2\0\nfcwd\0n/\xff\0\n"
+            b"p3\0\nf3\0n/file\0\np4\0\nfcwd\0n/ok\0\np5\0\nfcwd\0n/truncated"
+        )
+        with patch("local_port_manager.subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, output),
+            subprocess.CompletedProcess([], 2, output),
+            OSError("lsof"),
+        ]):
+            self.assertEqual(_read_process_paths({1, 2, 3, 4, 5}), {4: "/ok"})
+            self.assertEqual(_read_process_paths({4}), {})
+            self.assertEqual(_read_process_paths({4}), {})
 
 
 if __name__ == "__main__":

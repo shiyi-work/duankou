@@ -16,6 +16,9 @@ from container_discovery import enrich_listeners_with_containers
 from project_discovery import enrich_listeners_with_projects
 
 
+_CWD_BATCH_SIZE = 128
+
+
 class PortConflictError(ValueError):
     """端口无法分配给目标项目时抛出。"""
 
@@ -45,7 +48,6 @@ def scan_listening_ports():
         raise PortScanError("无法读取本机 TCP 监听端口")
 
     listeners = {}
-    process_paths = {}
     for line in result.stdout.splitlines()[1:]:
         columns = line.split(None, 8)
         if len(columns) < 9:
@@ -63,29 +65,59 @@ def scan_listening_ports():
             "family": columns[4],
             "address": re.sub(r"^(?:TCP|UDP)\s+", "", re.sub(r"\s+\(LISTEN\)$", "", columns[8])),
         }
-        if pid not in process_paths:
-            process_paths[pid] = None
-            try:
-                cwd_result = subprocess.run(
-                    ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-                    check=False,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    universal_newlines=True,
-                    timeout=2,
-                )
-                for cwd_line in cwd_result.stdout.splitlines():
-                    if cwd_line.startswith("n"):
-                        process_paths[pid] = cwd_line[1:]
-                        break
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        if process_paths[pid]:
-            listener["path"] = process_paths[pid]
         listener["address"] = re.sub(r"\s+\(LISTEN\)$", "", listener["address"])
         listeners[(port, pid, columns[0], listener["family"], listener["address"])] = listener
+    process_paths = _read_process_paths({item["pid"] for item in listeners.values() if item["pid"] is not None})
+    for listener in listeners.values():
+        path = process_paths.get(listener["pid"])
+        if path:
+            listener["path"] = path
     ordered = sorted(listeners.values(), key=lambda item: (item["port"], item["pid"] or 0))
     return enrich_listeners_with_projects(enrich_listeners_with_containers(ordered))
+
+
+def _read_process_paths(pids):
+    """用批量 lsof 读取监听进程的工作目录，失败时保留无路径结果。"""
+    if not pids:
+        return {}
+    paths = {}
+    ordered_pids = sorted(pids)
+    for offset in range(0, len(ordered_pids), _CWD_BATCH_SIZE):
+        batch = ordered_pids[offset:offset + _CWD_BATCH_SIZE]
+        requested = {str(pid): pid for pid in batch}
+        try:
+            result = subprocess.run(
+                [
+                    "lsof", "-nP", "-a", "-d", "cwd", "-p",
+                    ",".join(requested), "-F0pfn",
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        # 某些 PID 已退出时 lsof 返回 1，其他进程的完整记录仍然可用。
+        if result.returncode not in (0, 1):
+            continue
+
+        current_pid = None
+        current_fd = None
+        for entry in result.stdout.split(b"\0")[:-1]:
+            try:
+                field = entry.lstrip(b"\n").decode("utf-8")
+            except UnicodeDecodeError:
+                current_pid = current_fd = None
+                continue
+            if field.startswith("p"):
+                current_pid = requested.get(field[1:])
+                current_fd = None
+            elif field.startswith("f"):
+                current_fd = field[1:]
+            elif field.startswith("n/") and current_pid is not None and current_fd == "cwd":
+                paths[current_pid] = field[1:]
+    return paths
 
 
 def _listener_matches_project(listener_path, project_path):
@@ -326,6 +358,13 @@ def build_port_report(registry, listeners=None):
         for project in projects
         for port in project["ports"]
     }
+    ownership_cache = {}
+
+    def listener_matches_project(listener_path, project_path):
+        key = (listener_path, project_path)
+        if key not in ownership_cache:
+            ownership_cache[key] = _listener_matches_project(listener_path, project_path)
+        return ownership_cache[key]
 
     def merge_container_details(row, listener):
         """聚合探测结果，但不改变项目登记和冲突判定字段。"""
@@ -436,7 +475,7 @@ def build_port_report(registry, listeners=None):
             if not listener_path:
                 row.update(status="conflict", ownership="unverified")
                 continue
-            if _listener_matches_project(listener_path, project_path):
+            if listener_matches_project(listener_path, project_path):
                 if row["status"] != "conflict":
                     row.update(status="listening", ownership="verified")
             else:
