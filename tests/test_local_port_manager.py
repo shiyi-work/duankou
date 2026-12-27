@@ -281,6 +281,18 @@ class PortRegistryTests(unittest.TestCase):
             paths = _read_process_paths({1, 2, 3, 4, 5, 6})
         self.assertEqual(paths, {1: "/tmp/line\nfeed", 2: r"/tmp/line\nfeed", 3: "/tmp/端口", 4: str(literal)})
 
+    def test_cwd_lookup_checks_identity_when_caret_overlaps_a_backslash_escape(self):
+        root = Path(self.temp_dir.name).resolve()
+        # lsof 对这两个不同的目录名都输出同一串字节。
+        first, second = root / "s\x1cn", root / "s^\n"
+        output = b""
+        for pid, directory in enumerate((first, second), 1):
+            directory.mkdir()
+            info = directory.stat()
+            output += f"p{pid}\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino}\0n{root}/s^\\n\0\n".encode()
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(_read_process_paths({1, 2}), {2: str(second)})
+
     def test_cwd_lookup_keeps_batches_independent_on_timeout(self):
         responses = [
             subprocess.TimeoutExpired("lsof", 2, output=b"p1\0\nfcwd\0n/partial\0\n"),

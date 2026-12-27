@@ -91,8 +91,8 @@ def _cwd_path(raw, device, inode):
         path = raw.decode("utf-8")
         if "\0" in path:
             return None
-        # 例如 ^A 既可能是两个可见字符，也可能代表控制字符。仅接受身份吻合的路径。
-        if re.search(r"\^[@-_]", path):
+        # 控制字符的 ^ 表示可能与后续转义重叠，不能仅凭 ^ 后面的字符区分。
+        if "^" in path:
             if not device or not inode:
                 return None
             info = os.stat(path)
