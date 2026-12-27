@@ -17,6 +17,7 @@ from project_discovery import enrich_listeners_with_projects
 
 
 _CWD_BATCH_SIZE = 128
+_LSOF_ESCAPES = {b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\\": b"\\"}
 
 
 class PortConflictError(ValueError):
@@ -76,6 +77,32 @@ def scan_listening_ports():
     return enrich_listeners_with_projects(enrich_listeners_with_containers(ordered))
 
 
+def _cwd_path(raw, device, inode):
+    """还原 lsof 名称字段中的字节转义，避免不同目录被认作同一路径。"""
+    def unescape(match):
+        token = match[1]
+        if len(token) == 3:
+            return bytes.fromhex(token[1:].decode("ascii"))
+        return _LSOF_ESCAPES[token]
+
+    try:
+        if b"\\" in raw:
+            raw = re.sub(rb"\\(x[0-9a-fA-F]{2}|.|\Z)", unescape, raw)
+        path = raw.decode("utf-8")
+        if "\0" in path:
+            return None
+        # 例如 ^A 既可能是两个可见字符，也可能代表控制字符。仅接受身份吻合的路径。
+        if re.search(r"\^[@-_]", path):
+            if not device or not inode:
+                return None
+            info = os.stat(path)
+            if (info.st_dev, info.st_ino) != (int(device, 16), int(inode)):
+                return None
+        return path
+    except (KeyError, OSError, ValueError):
+        return None
+
+
 def _read_process_paths(pids):
     """用批量 lsof 读取监听进程的工作目录，失败时保留无路径结果。"""
     if not pids:
@@ -84,12 +111,12 @@ def _read_process_paths(pids):
     ordered_pids = sorted(pids)
     for offset in range(0, len(ordered_pids), _CWD_BATCH_SIZE):
         batch = ordered_pids[offset:offset + _CWD_BATCH_SIZE]
-        requested = {str(pid): pid for pid in batch}
+        requested = {str(pid).encode("ascii"): pid for pid in batch}
         try:
             result = subprocess.run(
                 [
                     "lsof", "-nP", "-a", "-d", "cwd", "-p",
-                    ",".join(requested), "-F0pfn",
+                    ",".join(map(str, batch)), "-F0pfDin",
                 ],
                 check=False,
                 stdout=subprocess.PIPE,
@@ -102,21 +129,23 @@ def _read_process_paths(pids):
         if result.returncode not in (0, 1):
             continue
 
-        current_pid = None
-        current_fd = None
+        current_pid = current_fd = device = inode = None
         for entry in result.stdout.split(b"\0")[:-1]:
-            try:
-                field = entry.lstrip(b"\n").decode("utf-8")
-            except UnicodeDecodeError:
-                current_pid = current_fd = None
-                continue
-            if field.startswith("p"):
+            field = entry.lstrip(b"\n")
+            if field.startswith(b"p"):
                 current_pid = requested.get(field[1:])
-                current_fd = None
-            elif field.startswith("f"):
+                current_fd = device = inode = None
+            elif field.startswith(b"f"):
                 current_fd = field[1:]
-            elif field.startswith("n/") and current_pid is not None and current_fd == "cwd":
-                paths[current_pid] = field[1:]
+                device = inode = None
+            elif field.startswith(b"D"):
+                device = field[1:]
+            elif field.startswith(b"i"):
+                inode = field[1:]
+            elif field.startswith(b"n/") and current_pid is not None and current_fd == b"cwd":
+                path = _cwd_path(field[1:], device, inode)
+                if path is not None:
+                    paths[current_pid] = path
     return paths
 
 
@@ -361,6 +390,8 @@ def build_port_report(registry, listeners=None):
     ownership_cache = {}
 
     def listener_matches_project(listener_path, project_path):
+        if not isinstance(listener_path, str) or not isinstance(project_path, str):
+            return _listener_matches_project(listener_path, project_path)
         key = (listener_path, project_path)
         if key not in ownership_cache:
             ownership_cache[key] = _listener_matches_project(listener_path, project_path)

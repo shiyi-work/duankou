@@ -246,12 +246,40 @@ class PortRegistryTests(unittest.TestCase):
 
         self.assertEqual(run.call_count, 2)
         self.assertEqual(run.call_args_list[1].args[0], [
-            "lsof", "-nP", "-a", "-d", "cwd", "-p", "100,200,300", "-F0pfn",
+            "lsof", "-nP", "-a", "-d", "cwd", "-p", "100,200,300", "-F0pfDin",
         ])
         self.assertEqual(
             [(item["pid"], item.get("path")) for item in listeners],
             [(100, "/tmp/project"), (100, "/tmp/project"), (200, "/tmp/另一个 project"), (300, None)],
         )
+
+    def test_malformed_registry_path_does_not_interrupt_other_ownership_checks(self):
+        root = str(Path(self.temp_dir.name).resolve())
+        self.registry.register("valid", [8000], path=root)
+        bad = self.registry.register("invalid", [8001], path=root)
+        data = json.loads(self.registry_path.read_text())
+        listeners = [{"port": port, "path": root} for port in (8000, 8001)]
+        for value in ([root], {"path": root}):
+            with self.subTest(value=value):
+                data["projects"][bad["id"]]["path"] = value
+                self.registry_path.write_text(json.dumps(data))
+                report = build_port_report(self.registry, listeners)
+                self.assertEqual([row["ownership"] for row in report["ports"]], ["verified", "mismatch"])
+
+    def test_cwd_lookup_distinguishes_escaped_paths_and_verifies_ambiguous_names(self):
+        literal = Path(self.temp_dir.name).resolve() / "^A"
+        literal.mkdir()
+        info = literal.stat()
+        output = (
+            b"p1\0\nfcwd\0n/tmp/line\\nfeed\0\np2\0\nfcwd\0n/tmp/line\\\\nfeed\0\n"
+            b"p3\0\nfcwd\0n/tmp/\\xe7\\xab\\xaf\\xe5\\x8f\\xa3\0\n"
+            + f"p4\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino}\0n{literal}\0\n".encode()
+            + f"p5\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino + 1}\0n{literal}\0\n".encode()
+            + f"p6\0\nfcwd\0n{literal}\0\n".encode()
+        )
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+            paths = _read_process_paths({1, 2, 3, 4, 5, 6})
+        self.assertEqual(paths, {1: "/tmp/line\nfeed", 2: r"/tmp/line\nfeed", 3: "/tmp/端口", 4: str(literal)})
 
     def test_cwd_lookup_keeps_batches_independent_on_timeout(self):
         responses = [
