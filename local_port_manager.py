@@ -10,7 +10,6 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from itertools import islice
 from pathlib import Path
 
 from container_discovery import enrich_listeners_with_containers
@@ -80,13 +79,23 @@ def scan_listening_ports():
     return enrich_listeners_with_projects(enrich_listeners_with_containers(ordered))
 
 
-def _caret_candidates(raw, start=0):
-    """先尝试字面值，再按需还原 ^A 等控制字符，保留 ^^A 的重叠解释。"""
+def _caret_candidates(raw):
+    """先尝试字面值，再用有界栈还原 ^A 等控制字符，保留 ^^A 的重叠解释。"""
     yield raw
-    for match in _LSOF_CARET.finditer(raw, start):
+    remaining = _CWD_PROBE_LIMIT - 1
+    pending = [(raw, 0)]
+    while pending and remaining:
+        current, start = pending.pop()
+        match = _LSOF_CARET.search(current, start)
+        if not match:
+            continue
         pos = match.start()
-        decoded = raw[:pos] + bytes([match[1][0] - 64]) + raw[pos + 2:]
-        yield from _caret_candidates(decoded, pos + 1)
+        decoded = current[:pos] + bytes([match[1][0] - 64]) + current[pos + 2:]
+        remaining -= 1
+        yield decoded
+        # 两条分支分别保留或替换当前位置。仅在产出新候选时扩展栈。
+        pending.append((current, pos + 1))
+        pending.append((decoded, pos + 1))
 
 
 def _cwd_identity(device, inode):
@@ -119,7 +128,7 @@ def _cwd_path(raw, device, inode):
 
     # ^\ 与反斜杠转义可能重叠，先从原始字段生成候选。限制每条记录的探测次数。
     identity = None
-    for candidate in islice(_caret_candidates(raw), _CWD_PROBE_LIMIT):
+    for candidate in _caret_candidates(raw):
         if b"\\" in candidate:
             candidate = re.sub(rb"\\(x[0-9a-fA-F]{2}|.|\Z)", unescape, candidate)
         if b"\0" in candidate:

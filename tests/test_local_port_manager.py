@@ -309,11 +309,11 @@ class PortRegistryTests(unittest.TestCase):
             self.assertEqual(_read_process_paths(set(expected)), expected)
 
     def test_cwd_lookup_bounds_ambiguous_path_probes(self):
-        output = b"p1\0\nfcwd\0D0x1\0i123\0n/tmp/" + b"^A" * 100 + b"\0\n"
+        output = b"p1\0\nfcwd\0D0x1\0i123\0n/tmp/" + b"^A" * 4096 + b"\0\np2\0\nfcwd\0n/tmp/next\0\n"
         with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)), \
                 patch("local_port_manager.os.stat", side_effect=FileNotFoundError) as stat:
-            self.assertEqual(_read_process_paths({1}), {})
-            self.assertLessEqual(stat.call_count, 16)
+            self.assertEqual(_read_process_paths({1, 2}), {2: "/tmp/next"})
+            self.assertEqual(stat.call_count, 16)
 
     def test_cwd_lookup_accepts_literal_unknown_escapes_only_with_matching_identity(self):
         literal = Path(self.temp_dir.name).resolve() / r"test\0\q"
