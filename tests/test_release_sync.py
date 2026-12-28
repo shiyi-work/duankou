@@ -21,6 +21,7 @@ class ReleaseTests(unittest.TestCase):
         self.dist = Path(temp.name) / "dist"
         self.mirror = Path(temp.name) / "mirror"
         self.tags, self.records, self.writes = {}, {}, []
+        self.peeled = {}
         self.latest = {}
         self.other_releases = {SOURCE: [], TARGET: []}
         self.files = {SOURCE: {}, TARGET: {}}
@@ -59,7 +60,7 @@ class ReleaseTests(unittest.TestCase):
         if repo not in self.tags:
             return ""
         oid = self.tags[repo]
-        return f"{oid}\t{ref}" + (f"\n{SHA}\t{peeled}" if oid != SHA else "")
+        return f"{oid}\t{ref}" + (f"\n{self.peeled.get(repo, SHA)}\t{peeled}" if oid != SHA else "")
 
     def api(self, repo, path, method="GET", **data):
         if method == "GET" and path == "/releases/latest":
@@ -112,6 +113,7 @@ class ReleaseTests(unittest.TestCase):
 
     def controller_finished(self):
         self.tags[TARGET] = self.tags[SOURCE]
+        self.latest[TARGET] = self.latest[SOURCE]
         self.records[TARGET] = deepcopy(self.records[SOURCE])
         self.records[TARGET].update(id=2, published_at="2026-12-30")
         self.files[TARGET] = dict(self.files[SOURCE])
@@ -185,6 +187,53 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.writes.count((SOURCE, "DELETE", "/releases/assets/100")), 1)
         self.assertEqual(self.writes.count((SOURCE, "upload", "manifest.json")), 1)
 
+    def test_target_tag_conflict_after_gate_stops_before_first_write(self):
+        release.run("gate", TAG, SHA, self.dist)
+        self.tags[TARGET] = OTHER
+        for commit in (OTHER, SHA):
+            self.peeled[TARGET] = commit
+            with self.subTest(commit=commit), self.assertRaisesRegex(RuntimeError, "标签"):
+                release.run("publish", TAG, SHA, self.dist)
+            self.assertFalse(self.writes)
+        self.tags[TARGET] = SHA
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.records[SOURCE]["draft"])
+
+    def test_target_tag_conflict_during_readback_preserves_draft(self):
+        original = release.fetch
+
+        def conflict(repo, record, tag):
+            files = original(repo, record, tag)
+            if record["draft"] and files.keys() == release.filenames(tag):
+                self.tags[TARGET] = OTHER
+            return files
+
+        with patch.object(release, "fetch", side_effect=conflict), self.assertRaisesRegex(RuntimeError, "标签对象"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertTrue(self.records[SOURCE]["draft"])
+        self.assertNotIn((SOURCE, "PATCH", "/releases/1"), self.writes)
+        self.writes.clear()
+        with self.assertRaisesRegex(RuntimeError, "标签对象"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.writes)
+        del self.tags[TARGET]
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertEqual(self.writes, [(SOURCE, "PATCH", "/releases/1")])
+
+    def test_changed_draft_during_readback_is_not_published(self):
+        original = release.fetch
+
+        def change_draft(repo, record, tag):
+            files = original(repo, record, tag)
+            if record["draft"] and files:
+                self.records[repo]["assets"][0]["id"] = 404
+            return files
+
+        with patch.object(release, "fetch", side_effect=change_draft), self.assertRaisesRegex(RuntimeError, "附件发生变化"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertTrue(self.records[SOURCE]["draft"])
+        self.assertNotIn((SOURCE, "PATCH", "/releases/1"), self.writes)
+
     def test_main_changes_after_draft_readback_stop_publication(self):
         original = release.fetch
 
@@ -241,9 +290,27 @@ class ReleaseTests(unittest.TestCase):
             self.other_releases[repo].append(dict(tag_name="v1.4.0", draft=False, prerelease=False))
         release.run("publish", TAG, SHA, self.dist)
         self.controller_finished()
+        self.writes.clear()
+        self.latest[TARGET] = TAG
+        with self.assertRaisesRegex(release.Retry, "Latest"):
+            release.run("mirror", TAG, SHA, self.mirror)
+        self.latest[TARGET] = "v1.4.0"
         release.run("mirror", TAG, SHA, self.mirror)
         self.assertEqual(self.latest, {SOURCE: "v1.4.0", TARGET: "v1.4.0"})
         self.assertFalse(self.records[TARGET]["draft"])
+        self.assertFalse(self.writes)
+
+    def test_latest_changes_between_reads_require_retry(self):
+        release.run("publish", TAG, SHA, self.dist)
+        self.controller_finished()
+
+        def advance(repo, path, *args, **kwargs):
+            if repo == TARGET and path == "/releases/latest":
+                self.latest[SOURCE] = "v1.4.0"
+            return self.api(repo, path, *args, **kwargs)
+
+        with patch.object(release, "api", side_effect=advance), self.assertRaisesRegex(release.Retry, "Latest"):
+            release.run("mirror", TAG, SHA, self.mirror)
 
     def test_draft_is_pending_but_published_mismatches_stop(self):
         release.run("publish", TAG, SHA, self.dist)

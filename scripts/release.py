@@ -36,6 +36,13 @@ def tag_object(repo, tag, revision):
     return refs[ref]
 
 
+def check_target_tag(tag, revision, oid):
+    # 即使剥离附注后指向同一提交，两个不同的标签对象也不能互换。
+    target = tag_object(TARGET, tag, revision)
+    require(target in (None, oid), "个人标签对象与组织不一致")
+    return target
+
+
 def releases(repo):
     # 按标签查询的公开接口会漏掉草稿。列出当前身份可见的全部发行记录。
     page = 1
@@ -189,11 +196,14 @@ def publish(tag, revision, directory):
     record = release(repo, tag)
     if record:
         require(metadata(record) == details, f"{repo} 发行说明或预发布状态不符")
-    current = tag_object(repo, tag, revision)
-    if current is None:
+    oid = tag_object(repo, tag, revision)
+    if oid is None:
         require(not record, "已有发行但标签缺失，停止自动修复")
+        check_target_tag(tag, revision, revision)
         api(repo, "/git/refs", "POST", ref=f"refs/tags/{tag}", sha=revision)
-    require(tag_object(repo, tag, revision) == revision, f"{repo} 标签对象不符")
+        oid = tag_object(repo, tag, revision)
+    require(oid == revision, f"{repo} 标签对象不符")
+    check_target_tag(tag, revision, oid)
     if not record:
         record = api(repo, "/releases", "POST", tag_name=tag, target_commitish=revision, draft=True, **details)
     if record["draft"]:
@@ -204,14 +214,18 @@ def publish(tag, revision, directory):
         for name in sorted(files.keys() - present.keys()):
             gh(repo, "release", "upload", tag, str(directory / name), "--repo", repo)
         fresh = release(repo, tag)
-        require(fresh["id"] == record["id"] and fresh["draft"] and metadata(fresh) == details
+        require(fresh and fresh["id"] == record["id"] and fresh["draft"] and metadata(fresh) == details
                 and fetch(repo, fresh, tag) == files, "草稿或附件校验失败")
         latest = make_latest(tag)
-        require(tag_object(repo, tag, revision) == revision, "发布前标签发生变化")
         verify_main(revision)
+        current = release(repo, tag)
+        require(current and current["id"] == fresh["id"] and current["draft"] and metadata(current) == details
+                and asset_snapshot(current) == asset_snapshot(fresh), "核验期间草稿或附件发生变化")
+        require(tag_object(repo, tag, revision) == oid, "发布前标签发生变化")
+        check_target_tag(tag, revision, oid)
         api(repo, f"/releases/{record['id']}", "PATCH", draft=False, make_latest=latest)
     final = release(repo, tag)
-    require(final["id"] == record["id"] and not final["draft"] and metadata(final) == details
+    require(final and final["id"] == record["id"] and not final["draft"] and metadata(final) == details
             and fetch(repo, final, tag) == files and tag_object(repo, tag, revision) == revision,
             f"{repo} 发布后核验未通过")
     verify_main(revision)
@@ -232,8 +246,7 @@ def audit_mirror(tag, revision):
     original = release(SOURCE, tag)
     require(oid and original and not original["draft"] and original["published_at"], "组织版本尚未发布")
     require(original["prerelease"] is False, "只允许核验已发布的稳定版")
-    target_oid = tag_object(TARGET, tag, revision)
-    require(target_oid in (None, oid), "个人标签对象与组织不一致")
+    target_oid = check_target_tag(tag, revision, oid)
     mirrored = release(TARGET, tag)
     if not mirrored or mirrored["draft"]:
         raise Retry(f"等待组织镜像控制器发布个人仓库 {tag}")
@@ -251,6 +264,12 @@ def audit_mirror(tag, revision):
                 and tag_object(repo, tag, revision) == oid and asset_snapshot(current) == asset_snapshot(snapshot),
                 f"核验期间 {repo} 发行已变化")
     verify_main(revision, mirror=True)
+    source_latest = api(SOURCE, "/releases/latest")["tag_name"]
+    target_latest = api(TARGET, "/releases/latest")["tag_name"]
+    if source_latest != target_latest:
+        raise Retry(f"等待 Latest 同步，组织 {source_latest}，个人 {target_latest}")
+    if api(SOURCE, "/releases/latest")["tag_name"] != source_latest:
+        raise Retry("核验期间组织 Latest 已变化")
     print(original["html_url"], mirrored["html_url"], revision, oid)
     for name in sorted(files):
         print(digest(files[name]), name)
