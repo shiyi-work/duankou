@@ -4,7 +4,7 @@
 
 当前代码版本见 [VERSION](VERSION)，已发布的安装包和校验值见 [GitHub Releases](https://github.com/shiyi-log/duankou/releases)。
 
-[![CI](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml)
+[![CI](https://github.com/shiyi-work/duankou/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiyi-work/duankou/actions/workflows/ci.yml)
 
 ## 功能
 
@@ -130,7 +130,21 @@ node --test web/tests/*.test.mjs
 
 ## 发布
 
-提交到 `main` 和 Pull Request 会自动运行 Python 3.9 与最新稳定版 Python 测试，以及前端测试。正式版本的标签由 `VERSION` 派生。发布工作流重新运行全量测试，校验标签提交后创建 GitHub Release，附上源码 ZIP 及校验文件和 Fuwu 所需的 `manifest.json`、`SHA256SUMS`、`duankou-python-X.Y.Z.tar.gz`。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+[组织仓库](https://github.com/shiyi-work/duankou) 的 `main` 是发布基线。开发分支从 `shiyi-log/duankou` 提交 PR 到组织仓库。两端的 GitHub Fork 关系与发布方向相反。CI 在 macOS 上运行 Python 3.9 和最新稳定版 Python 测试、前端测试和试打包。合并前核对最新提交、合并候选、独立审查、PR Agent 及必需审批。
+
+### 主分支同步
+
+组织 `main` 更新后，`sync-main.yml` 自动快进个人仓库并核对两端提交。个人仓库要求状态检查时，工作流可以发起或复用同步 PR。让必需检查在组织原提交上完成，由工作流直接快进。手工合并同步 PR 会产生不同的提交。
+
+专用 GitHub App 仅安装到 `shiyi-log/duankou`，授予 Contents、Workflows、Pull requests 读写权限。在组织仓库的 Actions 设置中配置变量 `MIRROR_APP_ID` 和密钥 `MIRROR_APP_PRIVATE_KEY`。PR 测试只读，跨仓库令牌仅用于组织主分支上的同步任务。同步失败后可在组织 `main` 上手动运行 **Sync main**。遇到分叉先核对两端历史，禁止强推。
+
+### 发布稳定版
+
+1. 在 PR 中更新 `VERSION` 和 [CHANGELOG.md](CHANGELOG.md)。合并和主分支验证通过后，在组织仓库的 **Release** 工作流选择 `main` 和 `publish`，填写版本标签（例如 `v1.3.1`）及已验证的 40 位提交 SHA。推送标签不会触发发布。
+2. 工作流锁定版本与提交，重跑全量测试，保存一套正式附件。组织标签和草稿创建后，逐项回读源码 ZIP、对应校验文件、`manifest.json`、`SHA256SUMS` 和 `duankou-python-X.Y.Z.tar.gz`，核验通过再发布。建议两端在仓库设置中启用不可变发行。
+3. 组织发布成功后，工作流显式调用主分支同步，再复制原标签对象、说明、发布状态和原始附件到个人仓库，逐文件比较 SHA256。Fuwu 继续使用个人仓库的发行清单。
+
+正式附件保存 30 天。组织上传中断时，在原运行中只重跑失败作业。组织已发布而镜像失败时，选择 `mirror` 并填写原标签和原 SHA。补跑仅补齐缺失内容，遇到同名不同对象、说明或附件差异时停止。已发布版本的修复通过新 PR 和新版本完成。
 
 在 Fuwu 将项目 `duankou` 绑定到 `shiyi-log/duankou`。用发行管理的「立即检查并同步」导入首个带 Fuwu 制品的正式版，后续由 Fuwu 发现新发行。首版需手工导入，因为旧 GitHub Release 的源码资产没有 Fuwu 发行清单。
 

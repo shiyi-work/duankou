@@ -1,0 +1,150 @@
+"""用内存中的两端发行记录验证发布顺序与故障补跑，不访问真实仓库。"""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import package_release, release
+from scripts.release import SOURCE, TARGET
+
+
+TAG, SHA, OTHER = "v1.3.1", "a" * 40, "b" * 40
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dist = Path(temp.name) / "dist"
+        self.mirror = Path(temp.name) / "mirror"
+        self.tags, self.records, self.writes = {}, {}, []
+        self.files = {SOURCE: {}, TARGET: {}}
+        self.reads = {SOURCE: set(), TARGET: set()}
+        for stub in (
+            patch.dict(os.environ, GITHUB_REPOSITORY=SOURCE, GITHUB_REF="refs/heads/main",
+                       GITHUB_SHA=SHA, OPERATION="publish"),
+            patch("subprocess.run", side_effect=AssertionError("禁止外部调用")),
+            patch.object(release, "git", side_effect=self.git),
+            patch.object(release, "tip", return_value=SHA),
+            patch.object(release, "api", side_effect=self.api),
+            patch.object(release, "gh", side_effect=self.gh),
+            patch.object(release, "print", create=True),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
+        with patch.object(package_release, "git", return_value=b"0"), \
+                patch.object(package_release, "source_files", return_value={"VERSION": b"1.3.1\n"}):
+            release.run("build", TAG, SHA, self.dist)
+
+    def git(self, command, *args):
+        if command == "rev-parse":
+            return SHA
+        if command == "merge-base":
+            self.assertEqual(args, ("--is-ancestor", SHA, "HEAD"))
+            return ""
+        if command == "show":
+            return {f"{SHA}:VERSION": "1.3.1", f"{SHA}:CHANGELOG.md": f"## {TAG} - date\n\n修复\n"}[args[0]]
+        if command == "archive":
+            Path(args[args.index("-o") + 1]).write_bytes(b"source archive")
+            return ""
+        self.assertEqual(command, "ls-remote")
+        url, ref, peeled = args
+        repo = url.removeprefix("https://github.com/").removesuffix(".git")
+        if repo not in self.tags:
+            return ""
+        oid = self.tags[repo]
+        return f"{oid}\t{ref}" + (f"\n{SHA}\t{peeled}" if oid != SHA else "")
+
+    def api(self, repo, path, method="GET", **data):
+        if method == "GET" and path.startswith("/releases?"):
+            return [self.records[repo]] if repo in self.records else []
+        self.writes.append((repo, method, path))
+        if method == "POST" and path == "/git/refs":
+            self.assertNotIn(repo, self.tags)
+            self.assertEqual(data["ref"], "refs/tags/" + TAG)
+            self.tags[repo] = data["sha"]
+        elif method == "POST" and path == "/releases":
+            self.assertIn(repo, self.tags)
+            self.assertNotIn(repo, self.records)
+            self.assertTrue(data["draft"])
+            self.records[repo] = dict(data, id=1, html_url="test", assets=[])
+        elif method == "PATCH" and path == "/releases/1":
+            self.assertEqual(data, {"draft": False})
+            self.assertEqual(self.reads[repo], release.filenames(TAG))
+            self.records[repo].update(data)
+        else:
+            self.fail((method, path))
+        return self.records.get(repo)
+
+    def gh(self, repo, *args):
+        assets = self.records[repo]["assets"]
+        if args[0] == "api":
+            name = assets[int(args[1].split("/")[-1])]["name"]
+            self.reads[repo].add(name)
+            return self.files[repo][name]
+        self.assertEqual(args[:3], ("release", "upload", TAG))
+        self.assertTrue(self.records[repo]["draft"])
+        path = Path(args[3])
+        self.assertNotIn(path.name, self.files[repo])
+        self.files[repo][path.name] = path.read_bytes()
+        self.writes.append((repo, "upload", path.name))
+        assets.append(dict(id=len(assets), name=path.name, state="uploaded", size=path.stat().st_size))
+
+    def test_publish_verify_then_copy_original_tag_and_assets_once(self):
+        release.run("gate", TAG, SHA, self.dist)
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.records[SOURCE]["draft"])
+        self.assertEqual(self.tags, {SOURCE: SHA})
+        self.tags[SOURCE] = OTHER  # 模拟历史附注标签，剥离附注后仍为 SHA。
+        with patch.object(release, "build", side_effect=AssertionError("镜像禁止重建")):
+            release.run("mirror", TAG, SHA, self.mirror)
+            self.assertEqual(self.tags[TARGET], OTHER)
+            self.assertEqual(self.files[SOURCE], self.files[TARGET])
+            self.assertEqual(release.metadata(self.records[SOURCE]), release.metadata(self.records[TARGET]))
+            self.assertFalse(self.records[TARGET]["draft"])
+            self.writes.clear()
+            release.run("mirror", TAG, SHA, self.mirror)
+            self.assertEqual(self.writes, [])
+
+    def test_resume_draft_after_interrupted_upload(self):
+        with patch.object(release, "gh", side_effect=release.Retry):
+            with self.assertRaises(release.Retry):
+                release.run("publish", TAG, SHA, self.dist)
+        self.assertTrue(self.records[SOURCE]["draft"])
+        with self.assertRaises(RuntimeError):
+            release.run("mirror", TAG, SHA, self.mirror)
+        self.assertNotIn(TARGET, self.tags)
+        self.gh(SOURCE, "release", "upload", TAG, str(self.dist / "manifest.json"))
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.records[SOURCE]["draft"])
+        self.assertEqual(len(self.files[SOURCE]), 5)
+
+    def test_tag_conflict_and_corrupt_published_asset_stop_without_writes(self):
+        release.run("publish", TAG, SHA, self.dist)
+        self.writes.clear()
+        self.tags[TARGET] = OTHER
+        with self.assertRaisesRegex(RuntimeError, "标签对象"):
+            release.run("mirror", TAG, SHA, self.mirror)
+        self.assertFalse(self.writes)
+        del self.tags[TARGET]
+        release.run("mirror", TAG, SHA, self.mirror)
+        self.files[TARGET]["manifest.json"] = b"damaged"
+        self.writes.clear()
+        with self.assertRaisesRegex(RuntimeError, "校验"):
+            release.run("mirror", TAG, SHA, self.mirror)
+        self.assertFalse(self.writes)
+
+    def test_reject_wrong_role_revision_and_corrupt_build_before_writes(self):
+        for key, value in (("GITHUB_REPOSITORY", TARGET), ("GITHUB_REF", "refs/heads/dev"),
+                           ("GITHUB_SHA", OTHER)):
+            with patch.dict(os.environ, {key: value}), self.assertRaises(RuntimeError):
+                release.run("publish", TAG, SHA, self.dist)
+        for revision in (SHA[:7], OTHER):
+            with self.assertRaises(RuntimeError):
+                release.run("publish", TAG, revision, self.dist)
+        (self.dist / "SHA256SUMS").write_bytes(b"bad")
+        with self.assertRaisesRegex(RuntimeError, "校验"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.writes)
