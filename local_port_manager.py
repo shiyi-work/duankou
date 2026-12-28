@@ -18,7 +18,7 @@ from project_discovery import enrich_listeners_with_projects
 
 _CWD_BATCH_SIZE = 128
 _CWD_PROBE_LIMIT = 16
-_LSOF_CARET = re.compile(rb"\^(?=([A-_]))")
+_LSOF_CARET = re.compile(rb"\^(?=([A-_?]))")
 _LSOF_ESCAPES = {b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\\": b"\\"}
 
 
@@ -90,7 +90,9 @@ def _caret_candidates(raw):
         if not match:
             continue
         pos = match.start()
-        decoded = current[:pos] + bytes([match[1][0] - 64]) + current[pos + 2:]
+        # ^? 表示 DEL。与 \x7f 和字面目录名 ^? 分开核验。
+        control = b"\x7f" if match[1] == b"?" else bytes([match[1][0] - 64])
+        decoded = current[:pos] + control + current[pos + 2:]
         remaining -= 1
         yield decoded
         # 两条分支分别保留或替换当前位置。仅在产出新候选时扩展栈。
