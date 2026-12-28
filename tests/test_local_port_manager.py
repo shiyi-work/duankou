@@ -291,7 +291,29 @@ class PortRegistryTests(unittest.TestCase):
             info = directory.stat()
             output += f"p{pid}\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino}\0n{root}/s^\\n\0\n".encode()
         with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
-            self.assertEqual(_read_process_paths({1, 2}), {2: str(second)})
+            self.assertEqual(_read_process_paths({1, 2}), {1: str(first), 2: str(second)})
+
+    def test_cwd_lookup_distinguishes_caret_control_bytes_and_literal_names(self):
+        root = Path(self.temp_dir.name).resolve()
+        names = ("^A^B", "\x01^B", "^A\x02", "\x01\x02", "^\x01", "\x1eA")
+        output = b""
+        expected = {}
+        for pid, name in enumerate(names, 1):
+            directory = root / name
+            directory.mkdir()
+            expected[pid] = str(directory)
+            info = directory.stat()
+            raw = "^A^B" if pid <= 4 else "^^A"
+            output += f"p{pid}\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino}\0n{root}/{raw}\0\n".encode()
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(_read_process_paths(set(expected)), expected)
+
+    def test_cwd_lookup_bounds_ambiguous_path_probes(self):
+        output = b"p1\0\nfcwd\0D0x1\0i123\0n/tmp/" + b"^A" * 100 + b"\0\n"
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)), \
+                patch("local_port_manager.os.stat", side_effect=FileNotFoundError) as stat:
+            self.assertEqual(_read_process_paths({1}), {})
+            self.assertLessEqual(stat.call_count, 16)
 
     def test_cwd_lookup_accepts_literal_unknown_escapes_only_with_matching_identity(self):
         literal = Path(self.temp_dir.name).resolve() / r"test\0\q"

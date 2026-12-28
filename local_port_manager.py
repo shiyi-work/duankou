@@ -10,6 +10,7 @@ import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 from container_discovery import enrich_listeners_with_containers
@@ -17,6 +18,8 @@ from project_discovery import enrich_listeners_with_projects
 
 
 _CWD_BATCH_SIZE = 128
+_CWD_PROBE_LIMIT = 16
+_LSOF_CARET = re.compile(rb"\^(?=([A-_]))")
 _LSOF_ESCAPES = {b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\\": b"\\"}
 
 
@@ -77,8 +80,31 @@ def scan_listening_ports():
     return enrich_listeners_with_projects(enrich_listeners_with_containers(ordered))
 
 
+def _caret_candidates(raw, start=0):
+    """先尝试字面值，再按需还原 ^A 等控制字符，保留 ^^A 的重叠解释。"""
+    yield raw
+    for match in _LSOF_CARET.finditer(raw, start):
+        pos = match.start()
+        decoded = raw[:pos] + bytes([match[1][0] - 64]) + raw[pos + 2:]
+        yield from _caret_candidates(decoded, pos + 1)
+
+
+def _cwd_identity(device, inode):
+    if not isinstance(device, bytes) or not isinstance(inode, bytes):
+        return None
+    if not re.fullmatch(rb"(?:0[xX])?[0-9a-fA-F]+", device):
+        return None
+    if not re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]+", inode):
+        return None
+    # lsof 的 D 字段为十六进制，i 字段默认十进制，仅显式 0x 前缀切换进制。
+    try:
+        return int(device, 16), int(inode, 16 if inode.lower().startswith(b"0x") else 10)
+    except ValueError:
+        return None
+
+
 def _cwd_path(raw, device, inode):
-    """还原 lsof 名称字段中的字节转义，避免不同目录被认作同一路径。"""
+    """歧义路径仅在设备号和文件编号均匹配时认领。"""
     unknown_escape = False
 
     def unescape(match):
@@ -91,28 +117,27 @@ def _cwd_path(raw, device, inode):
             return match[0]
         return _LSOF_ESCAPES[token]
 
-    try:
-        if b"\\" in raw:
-            raw = re.sub(rb"\\(x[0-9a-fA-F]{2}|.|\Z)", unescape, raw)
-        path = raw.decode("utf-8")
-        if "\0" in path:
-            return None
-        # 未知转义按原字节保留。它和控制字符的 ^ 表示都可能与真实目录名重叠。
-        if unknown_escape or "^" in path:
-            if not isinstance(device, bytes) or not isinstance(inode, bytes):
+    # ^\ 与反斜杠转义可能重叠，先从原始字段生成候选。限制每条记录的探测次数。
+    identity = None
+    for candidate in islice(_caret_candidates(raw), _CWD_PROBE_LIMIT):
+        if b"\\" in candidate:
+            candidate = re.sub(rb"\\(x[0-9a-fA-F]{2}|.|\Z)", unescape, candidate)
+        if b"\0" in candidate:
+            continue
+        try:
+            path = candidate.decode("utf-8")
+            if b"^" not in raw and not unknown_escape and "^" not in path:
+                return path
+            if identity is None:
+                identity = _cwd_identity(device, inode)
+            if identity is None:
                 return None
-            if not re.fullmatch(rb"(?:0[xX])?[0-9a-fA-F]+", device):
-                return None
-            if not re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]+", inode):
-                return None
-            # lsof 的 D 字段为十六进制，i 字段默认十进制，仅显式 0x 前缀切换进制。
-            reported_inode = int(inode, 16 if inode.lower().startswith(b"0x") else 10)
             info = os.stat(path)
-            if (info.st_dev, info.st_ino) != (int(device, 16), reported_inode):
-                return None
-        return path
-    except (OSError, ValueError):
-        return None
+        except (OSError, UnicodeDecodeError):
+            continue
+        if (info.st_dev, info.st_ino) == identity:
+            return path
+    return None
 
 
 def _read_process_paths(pids):
