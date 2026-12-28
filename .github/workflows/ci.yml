@@ -17,10 +17,9 @@ concurrency:
 
 jobs:
   test:
-    name: macOS 测试（Python 3.9 和 3.x）
-    # 只申请一台 Mac。两组测试各自保留失败状态和独立打包目录。
-    # GitHub 标准 x64 标签，参见 https://docs.github.com/en/actions/reference/runners/github-hosted-runners
-    runs-on: macos-26-intel
+    name: Ubuntu 测试（Python 3.9 和 3.x）
+    # macOS 专属的 FSEvents 和文件系统测试另在本地 Mac 核验。
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - name: 检出代码

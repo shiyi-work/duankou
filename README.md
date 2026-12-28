@@ -130,7 +130,9 @@ node --test web/tests/*.test.mjs
 
 ## 发布
 
-[组织仓库](https://github.com/shiyi-work/duankou) 的 `main` 是发布基线。开发分支从 `shiyi-log/duankou` 提交 PR 到组织仓库。两端的 GitHub Fork 关系与发布方向相反。CI 在 macOS 上运行 Python 3.9 和最新稳定版 Python 测试、前端测试和试打包。合并前核对最新提交、合并候选、独立审查、PR Agent 及必需审批。
+[组织仓库](https://github.com/shiyi-work/duankou) 的 `main` 是发布基线。开发分支从 `shiyi-log/duankou` 提交 PR 到组织仓库。两端的 GitHub Fork 关系与发布方向相反。PR、主分支和发布前检查使用 Ubuntu 24.04，运行 Python 3.9 和最新稳定版 Python 测试、前端测试和试打包。
+
+Linux 会跳过依赖 macOS FSEvents 和文件系统路径查询的测试。合并前在本地 Mac 对实际合并候选运行完整检查，发布前对锁定的组织提交复验。分别将 `PYTHON` 指向 Python 3.9 和最新稳定版解释器，例如 `PYTHON=python3.9 bash scripts/check_ci.sh`，确认没有跳过平台专属测试。合并前核对最新提交、合并候选、独立审查、PR Agent 及必需审批。
 
 ### 主分支同步
 
