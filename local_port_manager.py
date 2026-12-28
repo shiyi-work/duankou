@@ -154,7 +154,7 @@ def _listener_matches_project(listener_path, project_path):
     try:
         listener_root = Path(listener_path).expanduser().resolve()
         registered_root = Path(project_path).expanduser().resolve()
-    except (OSError, RuntimeError, TypeError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         return False
     broad_roots = {Path("/").resolve(), Path.home().resolve()}
     if registered_root in broad_roots:

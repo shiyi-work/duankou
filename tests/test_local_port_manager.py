@@ -259,7 +259,7 @@ class PortRegistryTests(unittest.TestCase):
         bad = self.registry.register("invalid", [8001], path=root)
         data = json.loads(self.registry_path.read_text())
         listeners = [{"port": port, "path": root} for port in (8000, 8001)]
-        for value in ([root], {"path": root}):
+        for value in ([root], {"path": root}, root + "\0bad"):
             with self.subTest(value=value):
                 data["projects"][bad["id"]]["path"] = value
                 self.registry_path.write_text(json.dumps(data))
