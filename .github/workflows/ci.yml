@@ -18,7 +18,8 @@ concurrency:
 jobs:
   test:
     name: 测试（Python ${{ matrix.python-version }}）
-    runs-on: macos-latest
+    # 避免 macOS arm64 队列容量不足导致任务在分配前被取消。
+    runs-on: macos-15-intel
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -31,6 +32,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: 核对本次合并候选或主分支提交
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: 设置 Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
