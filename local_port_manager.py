@@ -79,10 +79,16 @@ def scan_listening_ports():
 
 def _cwd_path(raw, device, inode):
     """还原 lsof 名称字段中的字节转义，避免不同目录被认作同一路径。"""
+    unknown_escape = False
+
     def unescape(match):
+        nonlocal unknown_escape
         token = match[1]
         if len(token) == 3:
             return bytes.fromhex(token[1:].decode("ascii"))
+        if token not in _LSOF_ESCAPES:
+            unknown_escape = True
+            return match[0]
         return _LSOF_ESCAPES[token]
 
     try:
@@ -91,15 +97,21 @@ def _cwd_path(raw, device, inode):
         path = raw.decode("utf-8")
         if "\0" in path:
             return None
-        # 控制字符的 ^ 表示可能与后续转义重叠，不能仅凭 ^ 后面的字符区分。
-        if "^" in path:
-            if not device or not inode:
+        # 未知转义按原字节保留。它和控制字符的 ^ 表示都可能与真实目录名重叠。
+        if unknown_escape or "^" in path:
+            if not isinstance(device, bytes) or not isinstance(inode, bytes):
                 return None
+            if not re.fullmatch(rb"(?:0[xX])?[0-9a-fA-F]+", device):
+                return None
+            if not re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]+", inode):
+                return None
+            # lsof 的 D 字段为十六进制，i 字段默认十进制，仅显式 0x 前缀切换进制。
+            reported_inode = int(inode, 16 if inode.lower().startswith(b"0x") else 10)
             info = os.stat(path)
-            if (info.st_dev, info.st_ino) != (int(device, 16), int(inode)):
+            if (info.st_dev, info.st_ino) != (int(device, 16), reported_inode):
                 return None
         return path
-    except (KeyError, OSError, ValueError):
+    except (OSError, ValueError):
         return None
 
 

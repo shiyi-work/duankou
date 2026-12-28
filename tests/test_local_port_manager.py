@@ -293,6 +293,32 @@ class PortRegistryTests(unittest.TestCase):
         with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
             self.assertEqual(_read_process_paths({1, 2}), {2: str(second)})
 
+    def test_cwd_lookup_accepts_literal_unknown_escapes_only_with_matching_identity(self):
+        literal = Path(self.temp_dir.name).resolve() / r"test\0\q"
+        literal.mkdir()
+        info = literal.stat()
+        output = (
+            f"p1\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino}\0n{literal}\0\n"
+            f"p2\0\nfcwd\0D{info.st_dev:#x}\0i{info.st_ino + 1}\0n{literal}\0\n"
+            f"p3\0\nfcwd\0n{literal}\0\n"
+        ).encode()
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(_read_process_paths({1, 2, 3}), {1: str(literal)})
+
+    def test_cwd_lookup_handles_explicit_hex_inode_and_rejects_malformed_identity(self):
+        literal = Path(self.temp_dir.name).resolve() / "^name"
+        literal.mkdir()
+        info = literal.stat()
+        device = f"{info.st_dev:#x}"
+        output = (
+            f"p1\0\nfcwd\0D{device}\0i{info.st_ino:#x}\0n{literal}\0\n"
+            f"p2\0\nfcwd\0Dinvalid\0i{info.st_ino}\0n{literal}\0\n"
+            f"p3\0\nfcwd\0D{device}\0i0xnotanumber\0n{literal}\0\n"
+            f"p4\0\nfcwd\0D{device}\0i{info.st_ino}\0n{literal}\0\n"
+        ).encode()
+        with patch("local_port_manager.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(_read_process_paths({1, 2, 3, 4}), {1: str(literal), 4: str(literal)})
+
     def test_cwd_lookup_keeps_batches_independent_on_timeout(self):
         responses = [
             subprocess.TimeoutExpired("lsof", 2, output=b"p1\0\nfcwd\0n/partial\0\n"),
