@@ -1,5 +1,6 @@
 """用内存中的两端发行记录验证发布顺序与故障补跑，不访问真实仓库。"""
 
+from copy import deepcopy
 import os
 from pathlib import Path
 import tempfile
@@ -30,6 +31,7 @@ class ReleaseTests(unittest.TestCase):
             patch("subprocess.run", side_effect=AssertionError("禁止外部调用")),
             patch.object(release, "git", side_effect=self.git),
             patch.object(release, "tip", return_value=SHA),
+            patch.object(release, "check_main", return_value=SHA),
             patch.object(release, "api", side_effect=self.api),
             patch.object(release, "gh", side_effect=self.gh),
             patch.object(release, "print", create=True),
@@ -63,7 +65,8 @@ class ReleaseTests(unittest.TestCase):
         if method == "GET" and path == "/releases/latest":
             return {"tag_name": self.latest[repo]}
         if method == "GET" and path.startswith("/releases?"):
-            return self.other_releases[repo] + ([self.records[repo]] if repo in self.records else [])
+            return deepcopy(self.other_releases[repo] + ([self.records[repo]] if repo in self.records else []))
+        self.assertEqual(repo, SOURCE, "禁止写入个人仓库")
         self.writes.append((repo, method, path))
         if method == "POST" and path == "/git/refs":
             self.assertNotIn(repo, self.tags)
@@ -80,7 +83,7 @@ class ReleaseTests(unittest.TestCase):
                 self.latest[repo] = TAG
             self.assertEqual(data, {"draft": False})
             self.assertEqual(self.reads[repo], release.filenames(TAG))
-            self.records[repo].update(data)
+            self.records[repo].update(data, published_at="2026-12-29")
         elif method == "DELETE" and path == "/releases/assets/100":
             self.assertTrue(self.records[repo]["draft"])
             asset = self.records[repo]["assets"].pop()
@@ -95,7 +98,10 @@ class ReleaseTests(unittest.TestCase):
         if args[0] == "api":
             name = assets[int(args[1].split("/")[-1])]["name"]
             self.reads[repo].add(name)
+            item = assets[int(args[1].split("/")[-1])]
+            item["download_count"] = item.get("download_count", 0) + 1
             return self.files[repo][name]
+        self.assertEqual(repo, SOURCE, "禁止向个人仓库上传附件")
         self.assertEqual(args[:3], ("release", "upload", TAG))
         self.assertTrue(self.records[repo]["draft"])
         path = Path(args[3])
@@ -104,20 +110,25 @@ class ReleaseTests(unittest.TestCase):
         self.writes.append((repo, "upload", path.name))
         assets.append(dict(id=len(assets), name=path.name, state="uploaded", size=path.stat().st_size))
 
-    def test_publish_verify_then_copy_original_tag_and_assets_once(self):
+    def controller_finished(self):
+        self.tags[TARGET] = self.tags[SOURCE]
+        self.records[TARGET] = deepcopy(self.records[SOURCE])
+        self.records[TARGET].update(id=2, published_at="2026-12-30")
+        self.files[TARGET] = dict(self.files[SOURCE])
+
+    def test_publish_then_wait_for_controller_and_verify_without_writing(self):
         release.run("gate", TAG, SHA, self.dist)
         release.run("publish", TAG, SHA, self.dist)
         self.assertFalse(self.records[SOURCE]["draft"])
         self.assertEqual(self.tags, {SOURCE: SHA})
-        self.tags[SOURCE] = OTHER  # 模拟历史附注标签，剥离附注后仍为 SHA。
-        with patch.object(release, "build", side_effect=AssertionError("镜像禁止重建")):
-            release.run("mirror", TAG, SHA, self.mirror)
-            self.assertEqual(self.tags[TARGET], OTHER)
-            self.assertEqual(self.files[SOURCE], self.files[TARGET])
-            self.assertEqual(release.metadata(self.records[SOURCE]), release.metadata(self.records[TARGET]))
-            self.assertFalse(self.records[TARGET]["draft"])
-            self.assertEqual(self.latest, {SOURCE: TAG, TARGET: TAG})
-            self.writes.clear()
+        self.tags[SOURCE] = OTHER  # 附注标签，剥离附注后仍为 SHA。
+        self.writes.clear()
+        with patch.object(release, "build", side_effect=AssertionError("镜像禁止重建")), \
+                patch.object(release.time, "sleep", side_effect=lambda _: self.controller_finished()) as sleep:
+            release.wait_for(lambda: release.run("mirror", TAG, SHA, self.mirror))
+            sleep.assert_called_once()
+            self.assertEqual(self.reads[TARGET], release.filenames(TAG))
+            self.assertFalse(self.mirror.exists())
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.writes, [])
 
@@ -138,7 +149,8 @@ class ReleaseTests(unittest.TestCase):
                 return {"status": self.relation, "merge_base_commit": {"sha": SHA}}
             return lookup(repo, path, *args, **kwargs)
 
-        with patch.object(release, "tip", return_value=OTHER), patch.object(release, "api", side_effect=compare):
+        with patch.object(release, "tip", return_value=OTHER), patch.object(release, "check_main", return_value=OTHER), \
+                patch.object(release, "api", side_effect=compare):
             self.relation = "diverged"
             with self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
                 release.run("publish", TAG, SHA, self.dist)
@@ -153,6 +165,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(self.writes)
             self.assertNotIn(TARGET, self.tags)
             self.relation = "ahead"
+            self.controller_finished()
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.tags[TARGET], SHA)
 
@@ -186,33 +199,30 @@ class ReleaseTests(unittest.TestCase):
                 return {"status": "diverged"}
             return self.api(repo, path, *args, **kwargs)
 
-        for repo, step, directory in ((SOURCE, "publish", self.dist), (TARGET, "mirror", self.mirror)):
-            with self.subTest(repo=repo), patch.object(release, "fetch", side_effect=read_draft), \
-                    patch.object(release, "api", side_effect=compare), self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
-                release.run(step, TAG, SHA, directory)
-            self.assertTrue(self.records[repo]["draft"])
-            self.assertNotIn((repo, "PATCH", "/releases/1"), self.writes)
-            release.tip.return_value = SHA
-            release.run(step, TAG, SHA, directory)
-            self.assertFalse(self.records[repo]["draft"])
-
-    def test_mirror_stays_draft_if_source_changes_during_upload(self):
+        with patch.object(release, "fetch", side_effect=read_draft), \
+                patch.object(release, "api", side_effect=compare), self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertTrue(self.records[SOURCE]["draft"])
+        self.assertNotIn((SOURCE, "PATCH", "/releases/1"), self.writes)
+        release.tip.return_value = SHA
         release.run("publish", TAG, SHA, self.dist)
-        original = self.records[SOURCE]["body"]
-        transfer = self.gh
+        self.assertFalse(self.records[SOURCE]["draft"])
 
-        def change_notes(repo, *args):
-            if repo == TARGET and args[:2] == ("release", "upload"):
-                self.records[SOURCE]["body"] = "更新的说明"
-            return transfer(repo, *args)
+    def test_detect_changes_during_download_on_either_side(self):
+        release.run("publish", TAG, SHA, self.dist)
+        self.controller_finished()
+        self.writes.clear()
 
-        with patch.object(release, "gh", side_effect=change_notes), self.assertRaisesRegex(RuntimeError, "组织发行已变化"):
-            release.run("mirror", TAG, SHA, self.mirror)
-        self.assertTrue(self.records[TARGET]["draft"])
-        self.assertNotIn((TARGET, "PATCH", "/releases/1"), self.writes)
-        self.records[SOURCE]["body"] = original
-        release.run("mirror", TAG, SHA, self.mirror)
-        self.assertFalse(self.records[TARGET]["draft"])
+        for changed in (SOURCE, TARGET):
+            def change_notes(repo, *args):
+                if repo == TARGET:
+                    self.records[changed]["body"] = "更新的说明"
+                return self.gh(repo, *args)
+
+            with patch.object(release, "gh", side_effect=change_notes), self.assertRaisesRegex(RuntimeError, "发行已变化"):
+                release.run("mirror", TAG, SHA, self.mirror)
+            self.records[changed]["body"] = "修复"
+        self.assertFalse(self.writes)
 
     def test_never_delete_nonempty_unknown_or_published_starter(self):
         with patch.object(release, "gh", side_effect=release.Retry), self.assertRaises(release.Retry):
@@ -230,16 +240,22 @@ class ReleaseTests(unittest.TestCase):
             self.latest[repo] = "v1.4.0"
             self.other_releases[repo].append(dict(tag_name="v1.4.0", draft=False, prerelease=False))
         release.run("publish", TAG, SHA, self.dist)
+        self.controller_finished()
         release.run("mirror", TAG, SHA, self.mirror)
         self.assertEqual(self.latest, {SOURCE: "v1.4.0", TARGET: "v1.4.0"})
         self.assertFalse(self.records[TARGET]["draft"])
 
-    def test_mirror_honors_explicit_source_latest(self):
+    def test_draft_is_pending_but_published_mismatches_stop(self):
         release.run("publish", TAG, SHA, self.dist)
-        self.latest[SOURCE] = "v1.3.0"
-        self.latest[TARGET] = "v1.3.0"
-        release.run("mirror", TAG, SHA, self.mirror)
-        self.assertEqual(self.latest[TARGET], "v1.3.0")
+        self.controller_finished()
+        self.writes.clear()
+        with patch.dict(self.records[TARGET], draft=True), self.assertRaises(release.Retry):
+            release.run("mirror", TAG, SHA, self.mirror)
+        for change in ({"name": "旧标题"}, {"body": "错误说明"}, {"prerelease": True}, {"published_at": None},
+                       {"assets": self.records[TARGET]["assets"][:-1]}):
+            with patch.dict(self.records[TARGET], change), self.assertRaises(RuntimeError):
+                release.run("mirror", TAG, SHA, self.mirror)
+        self.assertFalse(self.writes)
 
     def test_tag_conflict_and_corrupt_published_asset_stop_without_writes(self):
         release.run("publish", TAG, SHA, self.dist)
@@ -248,7 +264,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "标签对象"):
             release.run("mirror", TAG, SHA, self.mirror)
         self.assertFalse(self.writes)
-        del self.tags[TARGET]
+        self.controller_finished()
         release.run("mirror", TAG, SHA, self.mirror)
         self.files[TARGET]["manifest.json"] = b"damaged"
         self.writes.clear()

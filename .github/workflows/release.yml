@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 发布并同步，或仅补同步已发布版本
+        description: 发布并核验镜像，或仅等待并核验已发布版本的镜像
         type: choice
         options: [publish, mirror]
         required: true
@@ -108,30 +108,18 @@ jobs:
       !cancelled() && needs.gate.result == 'success' &&
       (needs.publish.result == 'success' || inputs.operation == 'mirror')
     uses: ./.github/workflows/sync-main.yml
-    secrets:
-      MIRROR_APP_PRIVATE_KEY: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
 
   mirror:
     needs: sync-main
     if: "!cancelled() && needs.sync-main.result == 'success'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 签发个人仓库发布令牌
-        id: app
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ vars.MIRROR_APP_ID }}
-          private-key: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
-          owner: shiyi-log
-          repositories: duankou
-          permission-contents: write
-      - name: 同步原标签、发布说明及原始附件，逐文件核对 SHA256
+      - name: 等待组织镜像控制器同步原标签和发行，逐文件核对两端 SHA256
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: python3 -m scripts.release mirror
