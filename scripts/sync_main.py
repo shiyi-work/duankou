@@ -40,8 +40,10 @@ def api(repo, path="", method="GET", **body):
     if result.returncode:
         message = (result.stdout + result.stderr).lower()
         if (repo == TARGET and path == "/git/refs/heads/main" and method == "PATCH"
-                and ("required status check" in message or "gh013" in message)):
+                and re.search(r"\brequired status checks?\b", message)):
             raise ChecksRequired
+        if "gh013" in message:
+            raise RuntimeError(f"{repo} 仓库规则拒绝更新，请核对 GH013 限制")
         status = re.search(r"http (\d{3})", message)
         code = status.group(1) if status else "未知"
         reason = f"GitHub {method} {repo}{path} 请求失败，HTTP {code}"

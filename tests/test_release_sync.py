@@ -121,7 +121,15 @@ class ReleaseTests(unittest.TestCase):
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.writes, [])
 
-    def test_publish_rechecks_main_history_after_ci(self):
+    def test_notes_read_version_only_from_heading(self):
+        for suffix in ("", " - 2026-12-27", "\t更新记录"):
+            with patch.object(release, "git", return_value=f"# 历史\n## {TAG}{suffix}\n修复\n## v1.3.0\n旧版"):
+                self.assertEqual(release.notes(TAG, SHA)["body"], "修复")
+        for text in (f"## {TAG}\n", f"## {TAG}\n说明\n## {TAG}\n重复", f"## {TAG}0\n相似"):
+            with patch.object(release, "git", return_value=text), self.assertRaises(RuntimeError):
+                release.notes(TAG, SHA)
+
+    def test_publish_and_mirror_recheck_main_history_after_ci(self):
         lookup = self.api
 
         def compare(repo, path, *args, **kwargs):
@@ -138,6 +146,15 @@ class ReleaseTests(unittest.TestCase):
             self.relation = "ahead"
             release.run("publish", TAG, SHA, self.dist)
             self.assertEqual(self.tags, {SOURCE: SHA})
+            self.writes.clear()
+            self.relation = "diverged"
+            with self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
+                release.run("mirror", TAG, SHA, self.mirror)
+            self.assertFalse(self.writes)
+            self.assertNotIn(TARGET, self.tags)
+            self.relation = "ahead"
+            release.run("mirror", TAG, SHA, self.mirror)
+            self.assertEqual(self.tags[TARGET], SHA)
 
     def test_resume_draft_after_interrupted_upload(self):
         with patch.object(release, "gh", side_effect=release.Retry):

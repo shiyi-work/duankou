@@ -67,7 +67,11 @@ def make_latest(repo, tag):
 def notes(tag, revision):
     changelog = git("show", f"{revision}:CHANGELOG.md")
     sections = re.split(r"^## ", changelog, flags=re.MULTILINE)
-    matches = [s.partition("\n")[2].strip() for s in sections if s.split(" ", 1)[0] == tag]
+    matches = []
+    for section in sections[1:]:
+        title, _, body = section.partition("\n")
+        if title.split(maxsplit=1)[:1] == [tag]:
+            matches.append(body.strip())
     require(len(matches) == 1 and matches[0], "缺少唯一的版本变更说明")
     return {"name": f"本地端口管理器 {tag}", "body": matches[0], "prerelease": False}
 
@@ -217,6 +221,11 @@ def run(step, tag, revision, directory):
         return
 
     head = tip(SOURCE)
+    # 触发后 main 可以继续前进。实际发布与补同步时都必须核实当前主线。
+    if step in ("publish", "mirror") and head != revision:
+        comparison = api(SOURCE, f"/compare/{revision}...{head}?per_page=1")
+        require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == revision,
+                "锁定提交已不在组织 main 历史中")
     if step == "gate":
         oid = tag_object(SOURCE, tag, revision)
         record = release(SOURCE, tag)
@@ -228,11 +237,6 @@ def run(step, tag, revision, directory):
         else:
             require(oid and record and not record["draft"], "组织版本尚未发布")
     elif step == "publish":
-        # CI 运行期间可以有新的合并，但不得发布已从主线移除的提交。
-        if head != revision:
-            comparison = api(SOURCE, f"/compare/{revision}...{head}?per_page=1")
-            require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == revision,
-                    "锁定提交已不在组织 main 历史中")
         publish(SOURCE, tag, revision, revision, notes(tag, revision), directory)
     elif step == "mirror":
         require(head == tip(TARGET), "主分支未同步，请补跑同步")

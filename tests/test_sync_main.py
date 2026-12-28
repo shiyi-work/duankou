@@ -10,7 +10,7 @@ from scripts import sync_main as mirror
 
 SOURCE, TARGET = mirror.SOURCE, mirror.TARGET
 OLD, NEW, NEXT = "a" * 40, "b" * 40, "c" * 40
-BLOCKED = "GH013: Repository rule violations found for refs/heads/main (HTTP 422)"
+BLOCKED = 'GH013: Required status check "PR Agent - Review" is expected (HTTP 422)'
 
 
 def review(**changes):
@@ -130,6 +130,14 @@ class SyncMainTests(unittest.TestCase):
             mirror.sync()
         self.assertEqual(self.checked, [NEW])
         self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST"])
+        self.assertEqual(self.refs[TARGET], OLD)
+
+    def test_signature_rule_is_not_a_request_for_status_checks(self):
+        self.errors = ["GH013: Commits must have verified signatures (HTTP 422)"]
+        with self.assertRaisesRegex(RuntimeError, "GH013"):
+            mirror.sync()
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH"])
+        self.assertFalse(self.pulls)
         self.assertEqual(self.refs[TARGET], OLD)
 
     def test_follow_moved_head_and_require_fresh_check(self):

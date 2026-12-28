@@ -19,6 +19,7 @@ jobs:
   test:
     name: macOS 测试（Python 3.9 和 3.x）
     # 只申请一台 Mac。两组测试各自保留失败状态和独立打包目录。
+    # GitHub 标准 x64 标签，参见 https://docs.github.com/en/actions/reference/runners/github-hosted-runners
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
