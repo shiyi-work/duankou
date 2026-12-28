@@ -20,6 +20,8 @@ class ReleaseTests(unittest.TestCase):
         self.dist = Path(temp.name) / "dist"
         self.mirror = Path(temp.name) / "mirror"
         self.tags, self.records, self.writes = {}, {}, []
+        self.latest = {}
+        self.other_releases = {SOURCE: [], TARGET: []}
         self.files = {SOURCE: {}, TARGET: {}}
         self.reads = {SOURCE: set(), TARGET: set()}
         for stub in (
@@ -58,8 +60,10 @@ class ReleaseTests(unittest.TestCase):
         return f"{oid}\t{ref}" + (f"\n{SHA}\t{peeled}" if oid != SHA else "")
 
     def api(self, repo, path, method="GET", **data):
+        if method == "GET" and path == "/releases/latest":
+            return {"tag_name": self.latest[repo]}
         if method == "GET" and path.startswith("/releases?"):
-            return [self.records[repo]] if repo in self.records else []
+            return self.other_releases[repo] + ([self.records[repo]] if repo in self.records else [])
         self.writes.append((repo, method, path))
         if method == "POST" and path == "/git/refs":
             self.assertNotIn(repo, self.tags)
@@ -71,9 +75,17 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(data["draft"])
             self.records[repo] = dict(data, id=1, html_url="test", assets=[])
         elif method == "PATCH" and path == "/releases/1":
+            self.assertIn(data["make_latest"], ("true", "false"))
+            if data.pop("make_latest") == "true":
+                self.latest[repo] = TAG
             self.assertEqual(data, {"draft": False})
             self.assertEqual(self.reads[repo], release.filenames(TAG))
             self.records[repo].update(data)
+        elif method == "DELETE" and path == "/releases/assets/100":
+            self.assertTrue(self.records[repo]["draft"])
+            asset = self.records[repo]["assets"].pop()
+            self.assertEqual((asset["id"], asset["size"], asset["state"]), (100, 0, "starter"))
+            return None
         else:
             self.fail((method, path))
         return self.records.get(repo)
@@ -104,6 +116,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(self.files[SOURCE], self.files[TARGET])
             self.assertEqual(release.metadata(self.records[SOURCE]), release.metadata(self.records[TARGET]))
             self.assertFalse(self.records[TARGET]["draft"])
+            self.assertEqual(self.latest, {SOURCE: TAG, TARGET: TAG})
             self.writes.clear()
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.writes, [])
@@ -135,9 +148,39 @@ class ReleaseTests(unittest.TestCase):
             release.run("mirror", TAG, SHA, self.mirror)
         self.assertNotIn(TARGET, self.tags)
         self.gh(SOURCE, "release", "upload", TAG, str(self.dist / "manifest.json"))
+        self.records[SOURCE]["assets"].append(dict(id=100, name="SHA256SUMS", state="starter", size=0))
         release.run("publish", TAG, SHA, self.dist)
         self.assertFalse(self.records[SOURCE]["draft"])
         self.assertEqual(len(self.files[SOURCE]), 5)
+        self.assertEqual(self.writes.count((SOURCE, "DELETE", "/releases/assets/100")), 1)
+        self.assertEqual(self.writes.count((SOURCE, "upload", "manifest.json")), 1)
+
+    def test_never_delete_nonempty_unknown_or_published_starter(self):
+        with patch.object(release, "gh", side_effect=release.Retry), self.assertRaises(release.Retry):
+            release.run("publish", TAG, SHA, self.dist)
+        record = self.records[SOURCE]
+        self.writes.clear()
+        for draft, name, size in ((True, "SHA256SUMS", 2), (True, "extra", 0), (False, "SHA256SUMS", 0)):
+            record.update(draft=draft, assets=[dict(id=100, name=name, state="starter", size=size)])
+            with self.assertRaises(RuntimeError):
+                release.run("publish", TAG, SHA, self.dist)
+            self.assertFalse(self.writes)
+
+    def test_older_backfill_does_not_move_latest_on_either_side(self):
+        for repo in (SOURCE, TARGET):
+            self.latest[repo] = "v1.4.0"
+            self.other_releases[repo].append(dict(tag_name="v1.4.0", draft=False, prerelease=False))
+        release.run("publish", TAG, SHA, self.dist)
+        release.run("mirror", TAG, SHA, self.mirror)
+        self.assertEqual(self.latest, {SOURCE: "v1.4.0", TARGET: "v1.4.0"})
+        self.assertFalse(self.records[TARGET]["draft"])
+
+    def test_mirror_honors_explicit_source_latest(self):
+        release.run("publish", TAG, SHA, self.dist)
+        self.latest[SOURCE] = "v1.3.0"
+        self.latest[TARGET] = "v1.3.0"
+        release.run("mirror", TAG, SHA, self.mirror)
+        self.assertEqual(self.latest[TARGET], "v1.3.0")
 
     def test_tag_conflict_and_corrupt_published_asset_stop_without_writes(self):
         release.run("publish", TAG, SHA, self.dist)

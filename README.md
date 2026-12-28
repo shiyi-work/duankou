@@ -136,7 +136,7 @@ node --test web/tests/*.test.mjs
 
 组织 `main` 更新后，`sync-main.yml` 自动快进个人仓库并核对两端提交。个人仓库要求状态检查时，工作流可以发起或复用同步 PR。让必需检查在组织原提交上完成，由工作流直接快进。手工合并同步 PR 会产生不同的提交。
 
-专用 GitHub App 仅安装到 `shiyi-log/duankou`，授予 Contents、Workflows、Pull requests 读写权限。在组织仓库的 Actions 设置中配置变量 `MIRROR_APP_ID` 和密钥 `MIRROR_APP_PRIVATE_KEY`。PR 测试只读，跨仓库令牌仅用于组织主分支上的同步任务。同步失败后可在组织 `main` 上手动运行 **Sync main**。遇到分叉先核对两端历史，禁止强推。
+专用 GitHub App 仅安装到 `shiyi-log/duankou`，授予 Contents、Workflows、Pull requests 读写权限和 Checks 只读权限。在组织仓库的 Actions 设置中配置变量 `MIRROR_APP_ID` 和密钥 `MIRROR_APP_PRIVATE_KEY`。PR 测试只读，跨仓库令牌仅用于组织主分支上的同步任务。同步失败后可在组织 `main` 上手动运行 **Sync main**。遇到分叉先核对两端历史，禁止强推。
 
 ### 发布稳定版
 

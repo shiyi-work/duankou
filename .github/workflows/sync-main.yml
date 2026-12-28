@@ -42,6 +42,7 @@ jobs:
           private-key: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
           owner: shiyi-log
           repositories: duankou
+          permission-checks: read
           permission-contents: write
           permission-workflows: write
           permission-pull-requests: write

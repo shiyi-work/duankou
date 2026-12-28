@@ -6,12 +6,15 @@ import os
 import re
 import subprocess
 import time
+from urllib.parse import urlencode
 
 
 SOURCE = "shiyi-work/duankou"
 TARGET = "shiyi-log/duankou"
 IDS = {SOURCE: 1503368162, TARGET: 1447253309}
 ATTEMPTS = 20
+REVIEW_NAME = "PR Agent - Review"
+REVIEW_APP = 6141786
 
 
 class Retry(Exception):
@@ -36,7 +39,8 @@ def api(repo, path="", method="GET", **body):
         raise Retry("GitHub 请求超时") from None
     if result.returncode:
         message = (result.stdout + result.stderr).lower()
-        if method == "PATCH" and "required status check" in message:
+        if (repo == TARGET and path == "/git/refs/heads/main" and method == "PATCH"
+                and ("required status check" in message or "gh013" in message)):
             raise ChecksRequired
         status = re.search(r"http (\d{3})", message)
         code = status.group(1) if status else "未知"
@@ -44,6 +48,8 @@ def api(repo, path="", method="GET", **body):
         if code in {"409", "429", "500", "502", "503", "504", "未知"}:
             raise Retry(reason)
         raise RuntimeError(reason)
+    if method == "DELETE" and not result.stdout.strip():  # GitHub 删除附件返回 204。
+        return None
     return json.loads(result.stdout)
 
 
@@ -60,7 +66,7 @@ def tip(repo):
     return obj["sha"]
 
 
-def ensure_review():
+def ensure_review(new):
     pulls = api(TARGET, "/pulls?state=open&base=main&head=shiyi-work:main")
     if not pulls:
         pulls = [api(
@@ -73,7 +79,24 @@ def ensure_review():
     for side, repo in (("base", TARGET), ("head", SOURCE)):
         if pr[side]["repo"]["id"] != IDS[repo] or pr[side]["ref"] != "main":
             raise RuntimeError("镜像 PR 来源或目标不符")
-    print(f"等待 {TARGET} PR #{pr['number']} 的必需检查", flush=True)
+    if pr["head"]["sha"] != new:
+        raise Retry("同步 PR 的 head 已变化，重新核对组织 main")
+
+    # PR 只触发检查。必须核对个人仓库原提交，不能用 PR 合并候选的结果替代。
+    query = urlencode({"check_name": REVIEW_NAME, "app_id": REVIEW_APP, "filter": "all", "per_page": 100})
+    checks = api(TARGET, f"/commits/{new}/check-runs?{query}")
+    runs = checks["check_runs"]
+    if checks["total_count"] > len(runs):
+        raise RuntimeError(f"{new} 检查结果不完整，无法确认最新审查")
+    matches = (run for run in runs if run["head_sha"] == new and run["name"] == REVIEW_NAME
+               and (run.get("app") or {}).get("id") == REVIEW_APP)
+    latest = max(matches, key=lambda run: run["id"], default=None)
+    if not latest or latest["status"] != "completed":
+        raise Retry(f"等待 {TARGET} PR #{pr['number']} 原提交 {new} 的 {REVIEW_NAME}")
+    if tip(SOURCE) != new:
+        raise Retry("等待检查期间组织 main 已更新")
+    if latest["conclusion"] != "success":
+        raise RuntimeError(f"{new} 的 {REVIEW_NAME} 未通过，结果为 {latest['conclusion']}")
 
 
 def sync():
@@ -81,6 +104,7 @@ def sync():
         raise RuntimeError("只能从组织仓库 main 执行")
     if not os.getenv("GH_TOKEN") or not os.getenv("GITHUB_TOKEN"):
         raise RuntimeError("缺少镜像令牌或组织读取令牌")
+    review_required = False
     for attempt in range(ATTEMPTS):
         try:
             old, new = tip(TARGET), tip(SOURCE)
@@ -90,11 +114,13 @@ def sync():
             diff = api(TARGET, f"/compare/{old}...{new}?per_page=1")
             if diff["status"] != "ahead" or diff["merge_base_commit"]["sha"] != old:
                 raise RuntimeError(f"无法快进，个人 {old}，组织 {new}。请核对分叉")
+            if review_required:
+                ensure_review(new)
             # 两端同属一个 Fork 网络。由服务器再次验证快进条件，防止比较后并发写入。
             try:
                 api(TARGET, "/git/refs/heads/main", "PATCH", sha=new, force=False)
             except ChecksRequired:
-                ensure_review()
+                review_required = True
                 raise Retry("保护规则尚未放行快进") from None
             # 重新读取实际引用，同时跟进运行期间发生的新合并。
             if tip(TARGET) == tip(SOURCE) == new:

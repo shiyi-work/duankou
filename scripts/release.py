@@ -33,17 +33,35 @@ def tag_object(repo, tag, revision):
     return refs[ref]
 
 
-def release(repo, tag):
+def releases(repo):
     # 按标签查询的公开接口会漏掉草稿。列出当前身份可见的全部发行记录。
     page = 1
     while True:
         records = api(repo, f"/releases?per_page=100&page={page}")
-        for record in records:
-            if record["tag_name"] == tag:
-                return record
+        yield from records
         if len(records) < 100:
-            return None
+            return
         page += 1
+
+
+def release(repo, tag):
+    return next((record for record in releases(repo) if record["tag_name"] == tag), None)
+
+
+def make_latest(repo, tag):
+    """补旧版时不改变 Latest。镜像只允许组织当前最新版成为 Latest。"""
+    if repo == TARGET and api(SOURCE, "/releases/latest")["tag_name"] != tag:
+        return "false"
+    version = tuple(map(int, tag[1:].split(".")))
+    for record in releases(repo):
+        if record["draft"] or record["prerelease"]:
+            continue
+        existing = record["tag_name"]
+        if not re.fullmatch("v" + VERSION_PATTERN, existing):
+            return "false"
+        if tuple(map(int, existing[1:].split("."))) > version:
+            return "false"
+    return "true"
 
 
 def notes(tag, revision):
@@ -123,6 +141,28 @@ def metadata(record):
     return {key: record[key] for key in ("name", "body", "prerelease")}
 
 
+def resume_draft(repo, record, tag, revision, oid, details, files):
+    """仅清除 GitHub 上传失败后留下的空占位。绝不替换已上传文件。"""
+    assets = record["assets"]
+    names_seen = {asset["name"] for asset in assets}
+    require(len(names_seen) == len(assets) and names_seen <= files.keys(), "草稿附件重复或未知")
+    pending = [a for a in assets if a["state"] != "uploaded"]
+    if not pending:
+        return record
+    require(record["draft"] and all(a["state"] == "starter" and a["size"] == 0 for a in pending),
+            "拒绝删除非空或状态未知的附件")
+    complete = dict(record, assets=[a for a in assets if a["state"] == "uploaded"])
+    require(all(files[name] == data for name, data in fetch(repo, complete, tag).items()),
+            "草稿已有附件内容不符")
+    for asset in pending:
+        fresh = release(repo, tag)
+        require(fresh and fresh["draft"] and fresh["id"] == record["id"] and metadata(fresh) == details
+                and tag_object(repo, tag, revision) == oid and asset in fresh["assets"],
+                "草稿或待恢复的空附件发生变化")
+        api(repo, f"/releases/assets/{int(asset['id'])}", "DELETE")
+    return complete
+
+
 def publish(repo, tag, revision, oid, details, directory):
     """同一版本只补草稿缺失项。已有标签、说明、附件均不得覆盖。"""
     files = {p.name: p.read_bytes() for p in directory.iterdir()}
@@ -138,6 +178,8 @@ def publish(repo, tag, revision, oid, details, directory):
     require(tag_object(repo, tag, revision) == oid, f"{repo} 标签对象不符")
     if not record:
         record = api(repo, "/releases", "POST", tag_name=tag, target_commitish=revision, draft=True, **details)
+    if record["draft"]:
+        record = resume_draft(repo, record, tag, revision, oid, details, files)
     present = fetch(repo, record, tag)
     require(all(files[n] == data for n, data in present.items()), f"{repo} 已有附件内容不符")
     if record["draft"]:
@@ -147,7 +189,7 @@ def publish(repo, tag, revision, oid, details, directory):
         require(fresh["id"] == record["id"] and fresh["draft"] and metadata(fresh) == details
                 and fetch(repo, fresh, tag) == files, "草稿或附件校验失败")
         require(tag_object(repo, tag, revision) == oid, "发布前标签发生变化")
-        api(repo, f"/releases/{record['id']}", "PATCH", draft=False)
+        api(repo, f"/releases/{record['id']}", "PATCH", draft=False, make_latest=make_latest(repo, tag))
     final = release(repo, tag)
     require(final["id"] == record["id"] and not final["draft"] and metadata(final) == details
             and fetch(repo, final, tag) == files and tag_object(repo, tag, revision) == oid,

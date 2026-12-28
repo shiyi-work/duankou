@@ -3,12 +3,19 @@ import os
 import subprocess
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from scripts import sync_main as mirror
 
 
 SOURCE, TARGET = mirror.SOURCE, mirror.TARGET
 OLD, NEW, NEXT = "a" * 40, "b" * 40, "c" * 40
+BLOCKED = "GH013: Repository rule violations found for refs/heads/main (HTTP 422)"
+
+
+def review(**changes):
+    return {"name": "PR Agent - Review", "id": 1, "app": {"id": 6141786},
+            "status": "completed", "conclusion": "success", "head_sha": NEW, **changes}
 
 
 class SyncMainTests(unittest.TestCase):
@@ -17,6 +24,9 @@ class SyncMainTests(unittest.TestCase):
         self.pulls = []
         self.writes = []
         self.errors = []
+        self.checks = []
+        self.checked = []
+        self.advance_during_check = False
         self.compare = "ahead"
         self.updated = None
         self.info = {name: {"full_name": name, "id": repo_id, "default_branch": "main",
@@ -41,7 +51,7 @@ class SyncMainTests(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN", env)
         if method != "GET":
             self.assertEqual(name, TARGET)
-            body = json.loads(input)
+            body = json.loads(input) if input else None
             self.writes.append((method, path, body))
         if not path:
             value = self.info[name]
@@ -59,12 +69,28 @@ class SyncMainTests(unittest.TestCase):
                 self.refs[SOURCE] = self.updated
             value = {}
         elif path == "pulls?state=open&base=main&head=shiyi-work:main":
+            for pr in self.pulls:
+                pr["head"]["sha"] = self.refs[SOURCE]
             value = self.pulls
         elif method == "POST" and path == "pulls":
             self.assertEqual((body["head"], body["base"]), ("shiyi-work:main", "main"))
-            value = {"number": 7, "head": {"ref": "main", "repo": self.info[SOURCE]},
+            value = {"number": 7, "head": {"ref": "main", "repo": self.info[SOURCE], "sha": self.refs[SOURCE]},
                      "base": {"ref": "main", "repo": self.info[TARGET]}}
             self.pulls.append(value)
+        elif path.startswith("commits/"):
+            self.assertEqual((name, method), (TARGET, "GET"))
+            self.assertTrue(self.pulls)
+            endpoint, query = path.split("?")
+            self.assertEqual(endpoint, f"commits/{self.refs[SOURCE]}/check-runs")
+            self.assertEqual(parse_qs(query), {"check_name": ["PR Agent - Review"], "app_id": ["6141786"],
+                                              "filter": ["all"], "per_page": ["100"]})
+            self.checked.append(self.refs[SOURCE])
+            runs = self.checks.pop(0) if self.checks else [review()]
+            value = {"total_count": len(runs), "check_runs": runs}
+            if self.advance_during_check:
+                self.refs[SOURCE] = NEXT
+        elif method == "DELETE" and path == "releases/assets/7":
+            return subprocess.CompletedProcess(args, 0, "", "")
         else:
             self.fail(f"未预期的 GitHub 操作 {method} {path}")
         return subprocess.CompletedProcess(args, 0, json.dumps(value), "")
@@ -79,6 +105,43 @@ class SyncMainTests(unittest.TestCase):
         self.errors = ["Required status check is expected (HTTP 422)"] * 2
         self.assertEqual(mirror.sync(), NEW)
         self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST", "PATCH", "PATCH"])
+        self.assertEqual(self.checked, [NEW, NEW])
+
+    def test_no_patch_retry_for_missing_merge_candidate_or_different_app(self):
+        self.errors = [BLOCKED]
+        self.checks = [[], [review(head_sha=NEXT), review(app={"id": 123}), review(name="CI")]]
+        with self.assertRaisesRegex(RuntimeError, "重试耗尽"):
+            mirror.sync()
+        self.assertEqual(self.checked, [NEW, NEW])
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST"])
+        self.assertEqual(self.refs[TARGET], OLD)
+
+    def test_newest_run_must_finish_successfully_before_retry(self):
+        self.errors = [BLOCKED]
+        self.checks = [[review(id=2, status="in_progress", conclusion=None), review()], [review(id=2)]]
+        self.assertEqual(mirror.sync(), NEW)
+        self.assertEqual(self.checked, [NEW, NEW])
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST", "PATCH"])
+
+    def test_latest_failure_stops_without_retrying_patch(self):
+        self.errors = [BLOCKED]
+        self.checks = [[review(), review(id=2, conclusion="failure")]]
+        with self.assertRaisesRegex(RuntimeError, "PR Agent - Review 未通过.*failure"):
+            mirror.sync()
+        self.assertEqual(self.checked, [NEW])
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST"])
+        self.assertEqual(self.refs[TARGET], OLD)
+
+    def test_follow_moved_head_and_require_fresh_check(self):
+        self.errors = [BLOCKED]
+        self.advance_during_check = True
+        self.checks = [[review()], [review(head_sha=NEXT)]]
+        self.assertEqual(mirror.sync(), NEXT)
+        self.assertEqual(self.checked, [NEW, NEXT])
+        self.assertEqual([body["sha"] for method, _, body in self.writes if method == "PATCH"], [NEW, NEXT])
+
+    def test_delete_asset_accepts_empty_no_content_response(self):
+        self.assertIsNone(mirror.api(TARGET, "/releases/assets/7", "DELETE"))
 
     def test_permission_denied_never_opens_pr_or_discloses_response(self):
         self.errors = ["forbidden private detail (HTTP 403)"]

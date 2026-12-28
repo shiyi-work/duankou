@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: duankou-release-${{ inputs.tag }}
+  # 两端共享 Latest 指针，旧版补跑和新版发布也须串行。
+  group: duankou-release
   cancel-in-progress: false
 
 env:
