@@ -167,10 +167,31 @@ def resume_draft(repo, record, tag, revision, oid, details, files):
     return complete
 
 
-def publish(repo, tag, revision, oid, details, directory):
+def verify_main(repo, revision):
+    """锁定提交须仍在组织主线上。进行镜像时两端还须同步。"""
+    head = tip(SOURCE)
+    if head != revision:
+        comparison = api(SOURCE, f"/compare/{revision}...{head}?per_page=1")
+        require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == revision,
+                "锁定提交已不在组织 main 历史中")
+    if repo == TARGET:
+        require(head == tip(TARGET), "主分支未同步，请补跑同步")
+
+
+def verify_source(tag, revision, oid, source_id, details, files):
+    record = release(SOURCE, tag)
+    require(record and record["id"] == source_id and not record["draft"] and metadata(record) == details
+            and tag_object(SOURCE, tag, revision) == oid and fetch(SOURCE, record, tag) == files,
+            "同步期间组织发行已变化，请重新核对")
+
+
+def publish(repo, tag, revision, oid, details, directory, source_id=None):
     """同一版本只补草稿缺失项。已有标签、说明、附件均不得覆盖。"""
     files = {p.name: p.read_bytes() for p in directory.iterdir()}
     verify(files, tag, revision)
+    if repo == TARGET:
+        require(source_id is not None, "缺少组织发行编号")
+    verify_main(repo, revision)
     record = release(repo, tag)
     if record:
         require(metadata(record) == details, f"{repo} 发行说明或预发布状态不符")
@@ -192,12 +213,19 @@ def publish(repo, tag, revision, oid, details, directory):
         fresh = release(repo, tag)
         require(fresh["id"] == record["id"] and fresh["draft"] and metadata(fresh) == details
                 and fetch(repo, fresh, tag) == files, "草稿或附件校验失败")
+        if repo == TARGET:
+            verify_source(tag, revision, oid, source_id, details, files)
+        latest = make_latest(repo, tag)
         require(tag_object(repo, tag, revision) == oid, "发布前标签发生变化")
-        api(repo, f"/releases/{record['id']}", "PATCH", draft=False, make_latest=make_latest(repo, tag))
+        verify_main(repo, revision)
+        api(repo, f"/releases/{record['id']}", "PATCH", draft=False, make_latest=latest)
     final = release(repo, tag)
     require(final["id"] == record["id"] and not final["draft"] and metadata(final) == details
             and fetch(repo, final, tag) == files and tag_object(repo, tag, revision) == oid,
             f"{repo} 发布后核验未通过")
+    if repo == TARGET:
+        verify_source(tag, revision, oid, source_id, details, files)
+    verify_main(repo, revision)
     print(final["html_url"], tag, revision, oid)
     for name in sorted(files):
         print(digest(files[name]), name)
@@ -220,13 +248,8 @@ def run(step, tag, revision, directory):
         build(tag, revision, directory)
         return
 
-    head = tip(SOURCE)
-    # 触发后 main 可以继续前进。实际发布与补同步时都必须核实当前主线。
-    if step in ("publish", "mirror") and head != revision:
-        comparison = api(SOURCE, f"/compare/{revision}...{head}?per_page=1")
-        require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == revision,
-                "锁定提交已不在组织 main 历史中")
     if step == "gate":
+        head = tip(SOURCE)
         oid = tag_object(SOURCE, tag, revision)
         record = release(SOURCE, tag)
         if operation == "publish":
@@ -239,7 +262,7 @@ def run(step, tag, revision, directory):
     elif step == "publish":
         publish(SOURCE, tag, revision, revision, notes(tag, revision), directory)
     elif step == "mirror":
-        require(head == tip(TARGET), "主分支未同步，请补跑同步")
+        verify_main(TARGET, revision)
         oid = tag_object(SOURCE, tag, revision)
         record = release(SOURCE, tag)
         require(oid and record and not record["draft"], "组织版本尚未发布")
@@ -249,11 +272,7 @@ def run(step, tag, revision, directory):
         directory.mkdir(exist_ok=True)
         for name, data in files.items():
             (directory / name).write_bytes(data)
-        publish(TARGET, tag, revision, oid, metadata(record), directory)
-        latest = release(SOURCE, tag)
-        require(latest["id"] == record["id"] and not latest["draft"] and metadata(latest) == metadata(record)
-                and tag_object(SOURCE, tag, revision) == oid and fetch(SOURCE, latest, tag) == files
-                and tip(SOURCE) == tip(TARGET), "同步期间组织发行或主分支已变化，请重新核对")
+        publish(TARGET, tag, revision, oid, metadata(record), directory, record["id"])
 
 
 if __name__ == "__main__":

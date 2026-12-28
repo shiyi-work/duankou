@@ -172,6 +172,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.writes.count((SOURCE, "DELETE", "/releases/assets/100")), 1)
         self.assertEqual(self.writes.count((SOURCE, "upload", "manifest.json")), 1)
 
+    def test_main_changes_after_draft_readback_stop_publication(self):
+        original = release.fetch
+
+        def read_draft(repo, record, tag):
+            files = original(repo, record, tag)
+            if record["draft"] and len(files) == 5:
+                release.tip.return_value = OTHER
+            return files
+
+        def compare(repo, path, *args, **kwargs):
+            if path == f"/compare/{SHA}...{OTHER}?per_page=1":
+                return {"status": "diverged"}
+            return self.api(repo, path, *args, **kwargs)
+
+        for repo, step, directory in ((SOURCE, "publish", self.dist), (TARGET, "mirror", self.mirror)):
+            with self.subTest(repo=repo), patch.object(release, "fetch", side_effect=read_draft), \
+                    patch.object(release, "api", side_effect=compare), self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
+                release.run(step, TAG, SHA, directory)
+            self.assertTrue(self.records[repo]["draft"])
+            self.assertNotIn((repo, "PATCH", "/releases/1"), self.writes)
+            release.tip.return_value = SHA
+            release.run(step, TAG, SHA, directory)
+            self.assertFalse(self.records[repo]["draft"])
+
+    def test_mirror_stays_draft_if_source_changes_during_upload(self):
+        release.run("publish", TAG, SHA, self.dist)
+        original = self.records[SOURCE]["body"]
+        transfer = self.gh
+
+        def change_notes(repo, *args):
+            if repo == TARGET and args[:2] == ("release", "upload"):
+                self.records[SOURCE]["body"] = "更新的说明"
+            return transfer(repo, *args)
+
+        with patch.object(release, "gh", side_effect=change_notes), self.assertRaisesRegex(RuntimeError, "组织发行已变化"):
+            release.run("mirror", TAG, SHA, self.mirror)
+        self.assertTrue(self.records[TARGET]["draft"])
+        self.assertNotIn((TARGET, "PATCH", "/releases/1"), self.writes)
+        self.records[SOURCE]["body"] = original
+        release.run("mirror", TAG, SHA, self.mirror)
+        self.assertFalse(self.records[TARGET]["draft"])
+
     def test_never_delete_nonempty_unknown_or_published_starter(self):
         with patch.object(release, "gh", side_effect=release.Retry), self.assertRaises(release.Retry):
             release.run("publish", TAG, SHA, self.dist)

@@ -68,21 +68,22 @@ def tip(repo):
     return obj["sha"]
 
 
-def ensure_review(new):
+def ensure_review(new, create):
+    # 补跑时恢复同步 PR 的检查要求。只在服务器明确要求状态检查后新建 PR。
     pulls = api(TARGET, "/pulls?state=open&base=main&head=shiyi-work:main")
-    if not pulls:
+    if not pulls and create:
         pulls = [api(
             TARGET, "/pulls", "POST", head="shiyi-work:main", base="main",
             title="核验组织 main 的镜像快进",
             body="仅用于触发个人仓库必需检查。请勿点合并，检查通过后工作流将直接快进到组织原提交。",
             maintainer_can_modify=False,
         )]
-    pr = pulls[0]
-    for side, repo in (("base", TARGET), ("head", SOURCE)):
-        if pr[side]["repo"]["id"] != IDS[repo] or pr[side]["ref"] != "main":
-            raise RuntimeError("镜像 PR 来源或目标不符")
-    if pr["head"]["sha"] != new:
-        raise Retry("同步 PR 的 head 已变化，重新核对组织 main")
+    for pr in pulls:
+        for side, repo in (("base", TARGET), ("head", SOURCE)):
+            if pr[side]["repo"]["id"] != IDS[repo] or pr[side]["ref"] != "main":
+                raise RuntimeError("镜像 PR 来源或目标不符")
+        if pr["head"]["sha"] != new:
+            raise Retry("同步 PR 的 head 已变化，重新核对组织 main")
 
     # PR 只触发检查。必须核对个人仓库原提交，不能用 PR 合并候选的结果替代。
     query = urlencode({"check_name": REVIEW_NAME, "app_id": REVIEW_APP, "filter": "all", "per_page": 100})
@@ -90,11 +91,13 @@ def ensure_review(new):
     runs = checks["check_runs"]
     if checks["total_count"] > len(runs):
         raise RuntimeError(f"{new} 检查结果不完整，无法确认最新审查")
+    if not pulls and not runs:
+        return  # 没有同步 PR 或既有审查，交由服务端判定是否需要检查。
     matches = (run for run in runs if run["head_sha"] == new and run["name"] == REVIEW_NAME
                and (run.get("app") or {}).get("id") == REVIEW_APP)
     latest = max(matches, key=lambda run: run["id"], default=None)
     if not latest or latest["status"] != "completed":
-        raise Retry(f"等待 {TARGET} PR #{pr['number']} 原提交 {new} 的 {REVIEW_NAME}")
+        raise Retry(f"等待 {TARGET} 原提交 {new} 的 {REVIEW_NAME}")
     if tip(SOURCE) != new:
         raise Retry("等待检查期间组织 main 已更新")
     if latest["conclusion"] != "success":
@@ -116,8 +119,7 @@ def sync():
             diff = api(TARGET, f"/compare/{old}...{new}?per_page=1")
             if diff["status"] != "ahead" or diff["merge_base_commit"]["sha"] != old:
                 raise RuntimeError(f"无法快进，个人 {old}，组织 {new}。请核对分叉")
-            if review_required:
-                ensure_review(new)
+            ensure_review(new, create=review_required)
             # 两端同属一个 Fork 网络。由服务器再次验证快进条件，防止比较后并发写入。
             try:
                 api(TARGET, "/git/refs/heads/main", "PATCH", sha=new, force=False)

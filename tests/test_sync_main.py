@@ -24,6 +24,7 @@ class SyncMainTests(unittest.TestCase):
         self.pulls = []
         self.writes = []
         self.errors = []
+        self.preexisting = []
         self.checks = []
         self.checked = []
         self.advance_during_check = False
@@ -79,15 +80,16 @@ class SyncMainTests(unittest.TestCase):
             self.pulls.append(value)
         elif path.startswith("commits/"):
             self.assertEqual((name, method), (TARGET, "GET"))
-            self.assertTrue(self.pulls)
             endpoint, query = path.split("?")
             self.assertEqual(endpoint, f"commits/{self.refs[SOURCE]}/check-runs")
             self.assertEqual(parse_qs(query), {"check_name": ["PR Agent - Review"], "app_id": ["6141786"],
                                               "filter": ["all"], "per_page": ["100"]})
-            self.checked.append(self.refs[SOURCE])
-            runs = self.checks.pop(0) if self.checks else [review()]
+            runs = self.preexisting
+            if self.pulls:
+                self.checked.append(self.refs[SOURCE])
+                runs = self.checks.pop(0) if self.checks else [review()]
             value = {"total_count": len(runs), "check_runs": runs}
-            if self.advance_during_check:
+            if self.pulls and self.advance_during_check:
                 self.refs[SOURCE] = NEXT
         elif method == "DELETE" and path == "releases/assets/7":
             return subprocess.CompletedProcess(args, 0, "", "")
@@ -122,6 +124,31 @@ class SyncMainTests(unittest.TestCase):
         self.assertEqual(mirror.sync(), NEW)
         self.assertEqual(self.checked, [NEW, NEW])
         self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST", "PATCH"])
+
+    def test_rerun_recovers_open_pr_review_before_first_patch(self):
+        self.errors = [BLOCKED]
+        self.checks = [[], []]
+        with self.assertRaisesRegex(RuntimeError, "重试耗尽"):
+            mirror.sync()
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH", "POST"])
+        self.writes.clear()
+        # 服务端此时会接受 PATCH，脚本仍必须先核验已有同步 PR 的原提交。
+        for result in ("skipped", "neutral"):
+            self.checks = [[review(), review(id=2, conclusion=result)]]
+            with self.assertRaisesRegex(RuntimeError, result):
+                mirror.sync()
+            self.assertEqual(self.refs[TARGET], OLD)
+            self.assertFalse(self.writes)
+        self.checks = [[review(id=3)]]
+        self.assertEqual(mirror.sync(), NEW)
+        self.assertEqual([method for method, _, _ in self.writes], ["PATCH"])
+
+    def test_existing_review_also_checked_without_open_pr(self):
+        self.preexisting = [review(id=2, conclusion="skipped"), review()]
+        with self.assertRaisesRegex(RuntimeError, "skipped"):
+            mirror.sync()
+        self.assertFalse(self.writes)
+        self.assertEqual(self.refs[TARGET], OLD)
 
     def test_latest_failure_stops_without_retrying_patch(self):
         self.errors = [BLOCKED]
