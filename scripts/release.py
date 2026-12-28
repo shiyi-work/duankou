@@ -186,6 +186,11 @@ def run(step, tag, revision, directory):
         else:
             require(oid and record and not record["draft"], "组织版本尚未发布")
     elif step == "publish":
+        # CI 运行期间可以有新的合并，但不得发布已从主线移除的提交。
+        if head != revision:
+            comparison = api(SOURCE, f"/compare/{revision}...{head}?per_page=1")
+            require(comparison["status"] == "ahead" and comparison["merge_base_commit"]["sha"] == revision,
+                    "锁定提交已不在组织 main 历史中")
         publish(SOURCE, tag, revision, revision, notes(tag, revision), directory)
     elif step == "mirror":
         require(head == tip(TARGET), "主分支未同步，请补跑同步")

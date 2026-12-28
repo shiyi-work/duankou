@@ -108,6 +108,24 @@ class ReleaseTests(unittest.TestCase):
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.writes, [])
 
+    def test_publish_rechecks_main_history_after_ci(self):
+        lookup = self.api
+
+        def compare(repo, path, *args, **kwargs):
+            if path.startswith("/compare/"):
+                self.assertEqual((repo, path), (SOURCE, f"/compare/{SHA}...{OTHER}?per_page=1"))
+                return {"status": self.relation, "merge_base_commit": {"sha": SHA}}
+            return lookup(repo, path, *args, **kwargs)
+
+        with patch.object(release, "tip", return_value=OTHER), patch.object(release, "api", side_effect=compare):
+            self.relation = "diverged"
+            with self.assertRaisesRegex(RuntimeError, "已不在组织 main 历史中"):
+                release.run("publish", TAG, SHA, self.dist)
+            self.assertFalse(self.writes)
+            self.relation = "ahead"
+            release.run("publish", TAG, SHA, self.dist)
+            self.assertEqual(self.tags, {SOURCE: SHA})
+
     def test_resume_draft_after_interrupted_upload(self):
         with patch.object(release, "gh", side_effect=release.Retry):
             with self.assertRaises(release.Retry):
