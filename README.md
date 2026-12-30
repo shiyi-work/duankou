@@ -125,8 +125,11 @@ python3 portctl.py run --project <项目编号> --ports 8300 --keepalive -- pyth
 
 ```sh
 python3 -m unittest discover -v
+python3 -IB -m unittest discover -s .github/actions/s3-artifact -v
 node --test web/tests/*.test.mjs
 ```
+
+`scripts/check_ci.sh` 包含 S3 离线测试，无需 AWS 凭据。
 
 ## 发布
 
@@ -158,7 +161,9 @@ Linux 会跳过依赖 macOS FSEvents 和文件系统路径查询的测试。合�
 2. 工作流锁定版本与提交，重跑 Ubuntu 检查，保存一套正式附件。组织标签和草稿创建后，逐项回读源码 ZIP、对应校验文件、`manifest.json`、`SHA256SUMS` 和 `duankou-python-X.Y.Z.tar.gz`，核验通过再发布。建议两端在仓库设置中启用不可变发行。
 3. 组织发布成功后，控制器复制原标签对象、说明、发布状态和原始附件到个人仓库。发布工作流显式调用主分支核验，等待个人发行并逐文件比较 SHA256。Fuwu 继续使用个人仓库的发行清单。
 
-正式构建的 Actions 制品保存 30 天。组织上传中断时，在原运行中只重跑失败作业。组织已发布而镜像失败时，先在控制器补跑项目同步，再在 **Release** 选择 `mirror` 并填写原标签和原 SHA 重新核验。遇到残留草稿、同名不同对象、说明或附件差异时停止核查，保留源端正式发行。已发布版本的修复通过新 PR 和新版本完成。
+组织仓库配置 `S3_ARTIFACT_BUCKET=shiyi-work-repos-apse1`、`S3_ARTIFACT_REGION=ap-southeast-1` 和本项目的 `S3_ARTIFACT_ROLE_ARN`。仅通过 OIDC 访问 `duankou/v1/1503368162/<运行 ID>/<尝试号>/`。制品标记为 `retention=30`，清理由桶策略决定。
+
+上传异常按[回执恢复方案](docs/s3-recovery.md)核对原运行、提交、版本和完整摘要。只重试原发布作业，禁止重建或覆盖。镜像失败先补控制器同步，再以原标签和 SHA 运行 **Release** 的 `mirror`。草稿残留、标签冲突或说明、附件不符时停止，保留原发行。修复须走新 PR 和新版本。
 
 在 Fuwu 将项目 `duankou` 绑定到 `shiyi-log/duankou`。用发行管理的「立即检查并同步」导入首个带 Fuwu 制品的正式版，后续由 Fuwu 发现新发行。首版需手工导入，因为旧 GitHub Release 的源码资产没有 Fuwu 发行清单。
 
