@@ -1,0 +1,646 @@
+"""Run-scoped transport."""
+from contextlib import ExitStack, contextmanager
+import errno
+import fnmatch
+import glob
+from hashlib import sha256
+import os
+from pathlib import Path
+from os.path import samestat
+import re
+import secrets
+import shutil
+import stat
+import sys
+import tempfile
+from time import sleep
+from types import SimpleNamespace
+import zipfile
+
+PROJECT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(PROJECT))
+try:
+    from scripts import artifact_scope as scope, release_handoff
+finally:
+    sys.path.pop(0)
+
+env = os.environ
+CHUNK = 1 << 20
+IO_ERRORS = (TimeoutError, ConnectionError)
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def hash_stream(source):
+    source.seek(0)
+    digest = sha256()
+    for chunk in iter(lambda: source.read(CHUNK), b""):
+        digest.update(chunk)
+    source.seek(0)
+    return digest.hexdigest()
+
+
+def member_parts(name):
+    parts = name.split("/")
+    if any(p in ("", ".", "..") or ":" in p or "\\" in p for p in parts):
+        raise ValueError("Invalid ZIP path")
+    return parts
+
+
+def files(paths):
+    selected, roots = set(), []
+    for line in paths.splitlines():
+        if not line.strip():
+            continue
+        path = Path(line.strip()).absolute()
+        check(path.is_relative_to(PROJECT), "Outside checkout")
+        scope.local_path(path)
+        check(not glob.has_magic(str(path.parent)), "Glob in parent")
+        wildcard = glob.has_magic(path.name)
+        base = path if not wildcard and path.is_dir() else path.parent
+        roots.append(base)
+        try:
+            (base if wildcard else path).lstat()
+        except FileNotFoundError:
+            continue
+        entries = [f for f in base.iterdir() if fnmatch.fnmatch(f.name, path.name)] if wildcard else [path]
+        while entries:
+            f = entries.pop()
+            mode = f.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError("Symlink input")
+            if stat.S_ISDIR(mode):
+                entries.extend(f.iterdir())
+            elif not stat.S_ISREG(mode) or not f.resolve().is_relative_to(base.resolve()):
+                raise ValueError("Invalid input")
+            elif not any(p.startswith(".") for p in f.relative_to(PROJECT).parts):
+                selected.add(f)
+    if selected:
+        root = Path(os.path.commonpath(roots))
+        for f in sorted(selected):
+            if (f.suffix.lower() in (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ppk",
+                                     ".log", ".ini", ".conf", ".cfg", ".env")
+                    or f.name.lower() in ("credentials", "config", "id_rsa", "id_ecdsa", "id_ed25519",
+                                          "id_ecdsa_sk", "id_ed25519_sk", "id_dsa")):
+                raise ValueError("Rejected private artifact")
+            relative = f.relative_to(root).as_posix()
+            member_parts(relative)
+            yield f, relative
+
+
+ARMOR_MARKER = b"-----BEGIN "
+
+
+def add_input(archive, path, relative, expected, limit):
+    with ExitStack() as stack:
+        parent = scope.directory_fd(stack, path.parent)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=parent)
+        source = stack.enter_context(os.fdopen(fd, "rb"))
+        before = os.fstat(fd)
+        check(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "Invalid input")
+        limit = scope.remaining(limit, before.st_size)
+        digest = sha256()
+        tail = b""
+        with archive.open(relative, "w") as target:
+            for chunk in iter(lambda: source.read(CHUNK), b""):
+                check(source.tell() <= before.st_size, "Growing input")
+                window = tail + chunk
+                check(ARMOR_MARKER not in window, "Blocked armored input")
+                tail = window[-(len(ARMOR_MARKER) - 1):]
+                digest.update(chunk)
+                target.write(chunk)
+        check(digest.hexdigest() == expected, "Unapproved content")
+        after = os.fstat(fd)
+        if (not samestat(before, scope.local_path(path).lstat())
+                or before.st_ctime_ns != after.st_ctime_ns or before.st_size != source.tell()):
+            raise ValueError("Input changed")
+        return limit
+
+
+def require_new_object(params, **kwargs):
+    params["IfNoneMatch"] = "*"
+
+
+WRITES = "PutObject", "CompleteMultipartUpload"
+
+
+def protect_writes(client):
+    for operation in WRITES:
+        client.meta.events.register("before-parameter-build.s3." + operation, require_new_object)
+
+
+def verify_destination(bucket, prefix):
+    check(bucket == scope.BUCKET and prefix == scope.run_prefix(env), "Wrong destination")
+
+
+def provenance(attempt):
+    return dict(repository=env["GITHUB_REPOSITORY_ID"], run=env["GITHUB_RUN_ID"],
+                attempt=attempt, version=scope.project_version(), revision=env["GITHUB_SHA"])
+
+
+def verify_upload(response, expected, size):
+    body = response["Body"]
+    try:
+        check(response.get("Metadata") == expected, "Upload metadata mismatch")
+        length = response.get("ContentLength")
+        check(type(length) is int and length == size and length, "Upload length mismatch")
+        digest = sha256()
+        received = 0
+        while True:
+            chunk = body.read(CHUNK)
+            check(isinstance(chunk, bytes) and received + len(chunk) <= size, "Invalid upload body")
+            if not chunk:
+                break
+            digest.update(chunk)
+            received += len(chunk)
+        check(received == size and digest.hexdigest() == expected["sha256"], "Upload checksum mismatch")
+    finally:
+        body.close()
+
+
+def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
+    for attempt in range(3):
+        try:
+            response = s3.get_object(Bucket=bucket, Key=key)
+            verify_upload(response, expected, size)
+            return
+        except FileNotFoundError as missing:
+            if lost is None:
+                raise
+            if attempt == 2:
+                raise lost from missing
+        except interrupted:
+            if attempt == 2:
+                raise
+        sleep(2 ** attempt)
+
+
+def upload(s3, bucket, prefix, tmp, uncertain=IO_ERRORS, interrupted=IO_ERRORS):
+    verify_destination(bucket, prefix)
+    with tempfile.TemporaryFile(dir=tmp) as archive:
+        send_bundle(s3, bucket, prefix, archive, uncertain, interrupted)
+
+
+def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
+    name = scope.check_name(env["ARTIFACT_NAME"])
+    check(not scope.RELEASE.fullmatch(name + ".zip"), "Reserved release name")
+    key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
+    days = int(env["ARTIFACT_DAYS"])
+    check(days in (1, 3, 7, 14, 30, 90), "Unsupported retention period")
+    level = int(env["ARTIFACT_LEVEL"])
+    method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
+    approved = {}
+    for line in env.get("APPROVED_INPUTS", "").splitlines():
+        sha, path = line.split("  ", 1)
+        check(path not in approved and re.fullmatch("[0-9a-f]{64}", sha), "Invalid approval")
+        approved[path] = sha
+    scope.remaining(scope.MAX_FILES, len(approved))
+    limit = scope.MAX_BYTES
+    with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
+        for f, relative in files(env["ARTIFACT_PATH"]):
+            expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
+            check(expected, "Unapproved input")
+            limit = add_input(z, f, relative, expected, limit)
+        check(not approved, "Missing approved inputs")
+        if not z.namelist():
+            policy = env["ARTIFACT_MISSING"]
+            if policy == "error":
+                raise FileNotFoundError("No matching artifact files")
+            if policy != "ignore":
+                print("::warning::No matching artifact files")
+            return
+    size = archive.tell()
+    scope.remaining(scope.MAX_BYTES, size)
+    sha = hash_stream(archive)
+    metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
+    lost = None
+    try:
+        s3.upload_fileobj(archive, bucket, key, ExtraArgs={
+            "Metadata": metadata.copy(), "Tagging": f"retention={days}",
+            "ServerSideEncryption": "AES256", "ChecksumAlgorithm": "SHA256",
+        })
+    except uncertain as error:
+        lost = error
+    confirm_upload(s3, bucket, key, metadata, size, lost, interrupted)
+    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        print(f"artifact-id={key}\nartifact-sha256={sha}", file=out)
+    print("Upload verified")
+
+
+def select(objects, prefix, attempt, name, pattern, exact):
+    chosen = {}
+    for key in objects:
+        match = key.startswith(prefix) and scope.KEY.fullmatch(key)
+        if not match or int(match[1]) > attempt or scope.RELEASE.fullmatch(match[2] + ".zip"):
+            continue
+        label = scope.check_name(match[2])
+        if exact and key != exact or name and label != name:
+            continue
+        if pattern and not fnmatch.fnmatchcase(label, pattern):
+            continue
+        chosen[label] = max(chosen.get(label, (0, "")), (int(match[1]), key))
+    if not chosen:
+        raise FileNotFoundError("No matches")
+    return {label: pair[1] for label, pair in sorted(chosen.items())}
+
+
+def stage_archive(archive, root, private, source, staged, folders, cleanup, limit):
+    with zipfile.ZipFile(archive) as z:
+        entries = z.infolist()
+        check(entries, "Empty artifact archive")
+        scope.remaining(scope.MAX_FILES, len(entries) + len(staged))
+        for entry in entries:
+            limit = scope.remaining(limit, entry.file_size)
+            parts = member_parts(scope.member_name(entry))
+            target = scope.local_path(root.joinpath(*parts))
+            if (target in staged or target in folders or any(target.is_relative_to(p) for p in private)
+                    or any(parent in staged for parent in target.parents)):
+                raise ValueError("Conflicting output paths")
+            folders.update(target.parents)
+            if target.exists():
+                raise FileExistsError("Artifact output already exists")
+            slot = str(len(staged))
+            with z.open(entry) as src, scope.new_file(source, slot) as dst:
+                inode = os.fstat(dst.fileno())
+                cleanup.callback(discard_staging, source, slot, inode, source)
+                digest = sha256()
+
+                def write(chunk):
+                    scope.remaining(entry.file_size, dst.tell() + len(chunk))
+                    digest.update(chunk)
+                    if dst.write(chunk) != len(chunk):
+                        raise OSError("Short staging write")
+
+                shutil.copyfileobj(src, SimpleNamespace(write=write))
+            staged[target] = slot, inode, entry.file_size, digest.digest()
+        return limit
+
+
+def verify(parent, name, item, handles, links=1):
+    _, inode, size, expected = item
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    handles.callback(os.close, fd)
+    before = os.fstat(fd)
+    if not samestat(before, inode) or before.st_size != size or before.st_nlink != links:
+        raise ValueError("Changed output file")
+    digest = sha256()
+    while chunk := os.read(fd, min(size + 1, CHUNK)):
+        digest.update(chunk)
+        size -= len(chunk)
+    if size or digest.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+        raise ValueError("Output changed")
+    return before
+
+
+def undo_output(parent, name, inode, vault, directory=False, item=None):
+    try:
+        if not samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), inode):
+            return
+        if vault is None:
+            raise RuntimeError("Rollback unavailable")
+        with scope.isolate(parent, name, vault) as held:
+            info = os.lstat(held, dir_fd=vault)
+            if not samestat(info, inode):
+                raise FileNotFoundError
+            if item:
+                with ExitStack() as handles:
+                    verify(vault, held, item, handles, info.st_nlink)
+            (os.rmdir if directory else os.unlink)(held, dir_fd=vault)
+    except FileNotFoundError:
+        if scope.same(parent, name, inode):
+            raise RuntimeError("Rollback failed")
+    except OSError as error:
+        if not directory or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def discard_staging(*args):
+    try:
+        undo_output(*args)
+    except OSError:
+        undo_output(*args)
+        raise
+
+
+def commit_download(dest, root, source, staged, cleanup, staging, private, vault, guard):
+    folders = {}
+
+    def rearm():
+        nonlocal vault
+        name, info = private, os.fstat(vault)
+        if not scope.same(root, name, info):
+            vault = None
+            name, vault, info = scope.private_dir(guard, root)
+        guard.callback(scope.remove_empty, root, name, info)
+
+    def open_parent(path, create=False, recover=False):
+        fd = os.dup(root)
+        folder = Path()
+        try:
+            for part in path.parent.parts:
+                folder /= part
+                if create and folder not in folders:
+                    try:
+                        os.lstat(part, dir_fd=fd)
+                    except FileNotFoundError:
+                        tmp = secrets.token_hex(16)
+                        os.mkdir(tmp, dir_fd=source)
+                        info = os.lstat(tmp, dir_fd=source)
+                        rollback.callback(undo, folder, info, True)
+                        try:
+                            scope.rename_exclusive(source, tmp, fd, part)
+                        except BaseException:
+                            undo_output(source, tmp, info, vault, True)
+                            raise
+                        folders[folder] = info
+                if recover:
+                    # Same-parent moves only.
+                    with os.scandir(fd) as entries:
+                        part = next((e.name for e in entries if e.inode() == folders[folder].st_ino), None)
+                    check(part, "Lost rollback directory")
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                info = os.fstat(fd)
+                check(samestat(folders.setdefault(folder, info), info), "Directory changed")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def undo(path, inode, directory=False):
+        try:
+            fd = open_parent(path)
+        except (ValueError, OSError):
+            fd = open_parent(path, recover=True)
+        try:
+            undo_output(fd, path.name, inode, vault, directory, staged.get(dest / path))
+        finally:
+            os.close(fd)
+
+    with ExitStack() as rollback:
+        for target, item in staged.items():
+            slot, inode, _, _ = item
+            relative = target.relative_to(dest)
+            with ExitStack() as handles:
+                fd = open_parent(relative, create=True)
+                handles.callback(os.close, fd)
+                verify(source, slot, item, handles)
+
+                def undo_link():
+                    # link may raise after success.
+                    linked = inode
+                    try:
+                        current = os.lstat(slot, dir_fd=source)
+                        if samestat(current, os.lstat(target.name, dir_fd=fd)):
+                            linked = current
+                    except OSError:
+                        pass
+                    undo_output(fd, target.name, linked, vault,
+                                item=item if samestat(linked, inode) else None)
+
+                try:
+                    os.link(slot, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    raise
+                except BaseException:
+                    undo_link()
+                    raise
+                try:
+                    check(samestat(os.lstat(slot, dir_fd=source), inode), "Staging changed")
+                    verify(fd, target.name, item, handles, links=2)
+                    check(samestat(scope.local_path(target).lstat(), inode), "Redirected output path")
+                except BaseException:
+                    undo_link()
+                    raise
+                rollback.callback(undo, relative, inode)
+        for slot, inode, _, _ in staged.values():
+            check(samestat(os.lstat(slot, dir_fd=source), inode), "Changed staged file")
+        cleanup.close()
+        try:
+            os.lstat(staging.name, dir_fd=root)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Staging remains")
+        verified = {}
+        for target, item in staged.items():
+            with ExitStack() as handles:
+                parent = open_parent(target.relative_to(dest))
+                handles.callback(os.close, parent)
+                verified[target] = verify(parent, target.name, item, handles)
+        rollback.callback(rearm)
+        guard.close()
+        for target, before in verified.items():
+            current = scope.local_path(target).lstat()
+            check(samestat(before, current) and current.st_ctime_ns == before.st_ctime_ns, "Output changed")
+        rollback.pop_all()
+
+
+def download(s3, bucket, prefix, tmp):
+    verify_destination(bucket, prefix)
+    name, exact = env["ARTIFACT_NAME"], env["ARTIFACT_ID"]
+    pattern = env["ARTIFACT_PATTERN"]
+    check(name or pattern or exact, "Missing selection")
+    if exact:
+        scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
+    dest = scope.local_path(env["ARTIFACT_PATH"])
+    if dest.exists() and not dest.is_dir():
+        raise NotADirectoryError(dest)
+    objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
+    pinned = env.get("EXPECTED_SHA256", "")
+    if pinned:
+        check(len(objects) == 1 and re.fullmatch("[0-9a-f]{64}", pinned), "Invalid checksum")
+    flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
+    staged, folders = {}, set()
+    with ExitStack() as handles, ExitStack() as guard, ExitStack() as cleanup:
+        packed = expanded = scope.MAX_BYTES
+        staging = None
+        for label, key in objects.items():
+            head = s3.head_object(Bucket=bucket, Key=key)
+            size = head.get("ContentLength")
+            packed = scope.remaining(packed, size)
+            info = head.get("Metadata") or {}
+            check(re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")), "Invalid metadata")
+            attempt = scope.original_attempt(key, prefix, env["GITHUB_RUN_ATTEMPT"])
+            expected = dict(provenance(attempt), sha256=info["sha256"], upload=info.get("upload"))
+            check(info == expected and re.fullmatch("[0-9a-f]{32}", info["upload"] or ""), "Wrong provenance")
+            check(not pinned or info["sha256"] == pinned, "Wrong checksum")
+            with tempfile.TemporaryFile(dir=tmp) as archive:
+                def write(chunk):
+                    scope.remaining(size, archive.tell() + len(chunk))
+                    return archive.write(chunk)
+
+                s3.download_fileobj(bucket, key, SimpleNamespace(write=write))
+                check(archive.tell() == size and hash_stream(archive) == info["sha256"], "Bad checksum")
+                if staging is None:
+                    root = scope.directory_fd(handles, dest, create=True)
+                    private, vault, owner = scope.private_dir(handles, root)
+                    guard.callback(scope.remove_empty, root, private, owner)
+                    tmp_name, source, info = scope.private_dir(handles, root)
+                    staging = dest / tmp_name
+                    cleanup.callback(discard_staging, root, tmp_name, info, vault, True)
+                expanded = stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
+                                         source, staged, folders, cleanup, expanded)
+        commit_download(dest, root, source, staged, cleanup, staging, private, vault, guard)
+    print(f"Downloaded and verified: {len(objects)}")
+
+
+def reject_redirect(response, **kwargs):
+    if response is None:
+        return
+    http, parsed = response
+    error = parsed.get("Error", {})
+    if (300 <= http.status_code < 400
+            or http.headers.get("x-amz-bucket-region", scope.REGION) != scope.REGION
+            or error.get("Region", scope.REGION) != scope.REGION
+            or error.get("Code") in ("301", "400", "PermanentRedirect", "AuthorizationHeaderMalformed",
+                                     "IllegalLocationConstraintException")):
+        raise ValueError("S3 redirect")
+
+
+def main():
+    scope.run_prefix(env)
+    if env["ARTIFACT_OP"] == "release-prepare":
+        return run(None)
+    sys.path.insert(0, env["ARTIFACT_LIB"])
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import (ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+                                     IncompleteReadError, ReadTimeoutError, ResponseStreamingError)
+    check(all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")), "Missing credentials")
+
+    def client(attempts):
+        retries = {"mode": "standard", "total_max_attempts": attempts}
+        s3 = boto3.client("s3", region_name=scope.REGION, config=Config(retries=retries))
+        s3.meta.events.register_first("needs-retry.s3", reject_redirect)
+        return s3
+
+    wrapped = ()
+    if env["ARTIFACT_OP"] == "upload":
+        from boto3.exceptions import S3UploadFailedError
+        wrapped = S3UploadFailedError
+    errors = IO_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
+                                 EndpointConnectionError, ResponseStreamingError, IncompleteReadError)
+    run(storage(client, wrapped), errors, errors)
+
+
+def service_code(error):
+    r = error.response
+    return r.get("ResponseMetadata", {}).get("HTTPStatusCode"), r.get("Error", {}).get("Code")
+
+
+def transient(error):
+    return service_code(error) in {
+        (400, "RequestTimeout"), (408, "RequestTimeout"), (500, "InternalError"), (502, "BadGateway"),
+        (503, "SlowDown"), (503, "ServiceUnavailable"), (504, "GatewayTimeout")
+    }
+
+
+RELEASE_IO = ("release-upload", "release-stage", "release-recover", "release-download")
+
+
+def storage(client, wrapped=()):
+    op = env["ARTIFACT_OP"]
+    if op == "upload":
+        store = client(1)
+        protect_writes(store)
+
+        def get_object(**request):
+            try:
+                return store.get_object(**request)
+            except store.exceptions.NoSuchKey:
+                raise FileNotFoundError("GetObject") from None
+            except store.exceptions.ClientError as error:
+                if error.operation_name == "GetObject" and transient(error):
+                    raise ConnectionError("Retry read") from error
+                raise
+
+        errors = (store.exceptions.ClientError,) + ((wrapped,) if wrapped else ())
+
+        def upload_fileobj(*args, **kwargs):
+            try:
+                return store.upload_fileobj(*args, **kwargs)
+            except errors as failure:
+                error = (failure.__cause__ or failure.__context__) if isinstance(failure, wrapped) else failure
+                if (isinstance(error, store.exceptions.ClientError)
+                        and error.operation_name in WRITES
+                        and transient(error)):
+                    raise ConnectionError("Uncertain upload") from failure
+                raise
+
+        return SimpleNamespace(upload_fileobj=upload_fileobj, get_object=get_object)
+    reader = client(5)
+    if op in RELEASE_IO:
+        @contextmanager
+        def service(store, operation):
+            try:
+                yield
+            except store.exceptions.ClientError as exc:
+                if exc.operation_name == operation:
+                    if operation == "PutObject" and service_code(exc) in (
+                            (409, "ConditionalRequestConflict"), (412, "PreconditionFailed")):
+                        raise release_handoff.Contended from exc
+                    if transient(exc):
+                        raise ConnectionError(operation) from exc
+                    if operation == "GetObject" and service_code(exc) == (404, "NoSuchKey"):
+                        raise FileNotFoundError(operation) from exc
+                raise
+
+        def put_object(**request):
+            with service(writer, "PutObject"):
+                return writer.put_object(**request)
+
+        def get_object(**request):
+            with service(reader, "GetObject"):
+                return reader.get_object(**request)
+
+        def paginator(name):
+            def paginate(**request):
+                with service(reader, "ListObjectsV2"):
+                    yield from reader.get_paginator(name).paginate(**request)
+            return SimpleNamespace(paginate=paginate)
+
+        result = SimpleNamespace(get_paginator=paginator, get_object=get_object)
+        if op in ("release-stage", "release-upload"):
+            writer = client(1)
+            result.put_object = put_object
+        return result
+    protect_writes(reader)
+    return reader
+
+
+def run(s3, uncertain=IO_ERRORS, interrupted=IO_ERRORS):
+    prefix = scope.run_prefix(env)
+    op = env["ARTIFACT_OP"]
+    if op in RELEASE_IO + ("release-check", "release-prepare"):
+        return release_handoff.run(s3, env, uncertain, interrupted)
+    bucket = scope.BUCKET
+    check(op in ("upload", "download", "check-new"), "Invalid artifact operation")
+    if op == "check-new":
+        suffix = "/" + scope.check_name(env["ARTIFACT_NAME"]) + ".zip"
+        for key in scope.keys(s3, bucket, scope.PREFIX):
+            if key.endswith(suffix):
+                run = key.removeprefix(scope.PREFIX).split("/", 1)[0]
+                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {run}")
+        return
+    with tempfile.TemporaryDirectory(dir=env["RUNNER_TEMP"]) as folder:
+        if op == "upload":
+            return upload(s3, bucket, prefix, folder, uncertain, interrupted)
+        download(s3, bucket, prefix, folder)
+
+
+def cli():
+    try:
+        main()
+    except Exception:
+        print("Artifact transfer failed", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
