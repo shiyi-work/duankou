@@ -1,0 +1,2060 @@
+"""离线模拟官方 Codex 摘要、合并候选与提交状态。"""
+
+import copy
+from itertools import chain, cycle, product, repeat
+from functools import partial, wraps
+import json
+import os
+from unittest import TestCase
+from contextlib import ExitStack, contextmanager
+from unittest.mock import DEFAULT, patch
+
+from scripts import verify_codex as gate
+from scripts.verify_codex import Candidate, unbound
+
+
+OK, FAIL, WAIT = "success", "failure", "pending"
+C = Candidate(7, "a" * 40, "b" * 40, "c" * 40)
+MOVED = Candidate(7, C.base, "e" * 40, "f" * 40)
+BASE, HEAD, TIP = C.base, C.head, MOVED.head
+PEER_MOVED = Candidate(8, MOVED.base, TIP, MOVED.merge)
+ALT = Candidate(7, BASE, HEAD, "f" * 40)
+PEER = Candidate(8, BASE, HEAD, C.merge)
+
+
+def log_of(head):
+    return f"/commits/{head}/statuses?per_page=100"
+
+
+LOG = log_of(HEAD)
+PAGE_TWO = LOG + "&page=2"
+ISSUES = "/issues?state=open&per_page=100"
+OWNER = dict(id=304774077, login="shiyi-log", type="User")
+WRITER = dict(id=41898282, login="github-actions[bot]", type="Bot")
+CLEAN = dict(commit_sha=HEAD, status="completed", has_any_findings=False, has_unresolved_findings=False)
+DISABLED = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
+UNKNOWN = dict(mergeable=None, merge_commit_sha=None)
+UNCONFIRMED = dict(mergeable=None, merge_commit_sha=ALT.merge)
+MAIN = "/git/ref/heads/main"
+DETAIL = "/pulls/7"
+PULLS = "/pulls?state=open&base=main&per_page=100"
+NOTES = "/issues/7/comments?per_page=100"
+BOOL = False, True
+OMITTED = object()
+PENDING = unbound(HEAD)
+
+
+override = patch.dict
+
+
+environ = partial(override, os.environ)
+
+
+def at(time):
+    return f"2026-12-18T{time}Z"
+
+
+NOON = at("12:00:00")
+AFTER_REVIEW = at("15:12:00")
+EARLY, CUTOFF, LATE = (at(f"{hour}:00:00") for hour in (13, 14, 16))
+
+
+mocked = partial(patch.object, gate)
+
+
+def stub(method, effect):
+    return mocked(method, side_effect=effect)
+
+
+def fault_at(method, after=None):
+    def timeout(c):
+        after()
+        raise TimeoutError
+
+    return stub(method, timeout if after is not None else TimeoutError)
+
+
+def replies(routes):
+    read = gate.read
+
+    def dispatch(path):
+        if path in routes:
+            response = next(routes[path])
+            if response is TimeoutError:
+                raise TimeoutError
+            if callable(response):
+                response = response()
+            if response is not DEFAULT:
+                return response
+        return read(path)
+
+    return stub("read", dispatch)
+
+
+def read_once(route, occurrence, response):
+    sequence = chain(repeat(DEFAULT, occurrence - 1), [response], repeat(DEFAULT))
+    return replies({route: sequence})
+
+
+def is_past(route, req):
+    return route == "graphql" and "beforeCommit" in req["query"]
+
+
+def page_of(nodes, cursor=None):
+    info = dict(hasNextPage=cursor is not None)
+    if cursor is not None:
+        info["endCursor"] = cursor
+    return dict(nodes=nodes, pageInfo=info)
+
+
+def page_for(nodes, variables, field, size):
+    start = int(variables.get(field) or 0)
+    end = start + size
+    return dict(nodes=nodes[start:end], pageInfo=dict(hasNextPage=end < len(nodes), endCursor=str(end)))
+
+
+def saved(state=OK, writer=WRITER, *, key=C, renew=False, **fields):
+    row = key.status(state, renew)
+    if writer == OWNER:
+        row["target_url"] = row["target_url"].removesuffix(gate.RUN)
+    return dict(row, creator=writer, **fields)
+
+
+def renewal(when=CUTOFF, **fields):
+    return saved(WAIT, renew=True, created_at=when, **fields)
+
+
+def with_field(data, key, value):
+    fields = {**data, key: value}
+    if value is OMITTED:
+        del fields[key]
+    return fields
+
+
+def summary(code=CLEAN, security=DISABLED):
+    req = {"code_review": code}
+    if security is not OMITTED:
+        req["security_review"] = security
+    data = json.dumps(req, separators=(",", ":"))
+    return ("<!-- codex-pull-request-review-summary -->\n"
+            f"<!-- codex-review-state:v1 {data} -->\n\n<details>Codex Review Summary</details>")
+
+
+class GitHubTests(TestCase):
+    def test_request_budget(self):
+        with environ(GH_TOKEN="offline"), mocked("remaining", 1), \
+                patch("subprocess.run") as run:
+            run.return_value.stdout = "{}"
+            gate.read(DETAIL)
+            with self.assertRaises(ValueError):
+                gate.read(PULLS)
+            run.assert_called_once()
+            with mocked("deadline", 26), mocked("monotonic", return_value=0), \
+                    mocked("remaining", 20):
+                with gate.hold_back(14, 25):
+                    gate.read(NOTES)
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 1)
+
+    def test_cli_environment(self):
+        with environ(GH_TOKEN="offline", OTHER="unrelated"), \
+                patch("subprocess.run") as run:
+            run.return_value.stdout = "{}"
+            self.assertEqual(gate.read(DETAIL), {})
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["GH_TOKEN"], "offline")
+            self.assertEqual(set(env), {"PATH", "HOME", "GH_TOKEN"})
+
+
+class VerifyCodexTests(TestCase):
+    eq = TestCase.assertEqual
+    raises = TestCase.assertRaises
+    true = TestCase.assertTrue
+    false = TestCase.assertFalse
+    case = TestCase.subTest
+    excludes = TestCase.assertNotIn
+
+    def setUp(self):
+        fork = dict(id=1447253309, full_name="shiyi-log/duankou", private=False, owner=OWNER)
+        repo = dict(id=1503368162, full_name="shiyi-work/duankou", private=False,
+                fork=True, default_branch="main", parent=fork)
+        self.pr = dict(number=7, state="open", draft=False, user=OWNER, mergeable=True, merge_commit_sha=C.merge,
+                head=dict(ref="codex/task", repo=fork, sha=HEAD), base=dict(ref="main", repo=repo, sha=BASE))
+        self.alternate = dict(self.pr, merge_commit_sha=ALT.merge)
+        self.other = dict(self.pr, number=8)
+        self.report = dict(id=5, node_id="summary", updated_at=at("14:38:05"), body=summary(),
+                user=dict(id=199175422, login="chatgpt-codex-connector[bot]", type="Bot"),
+                performed_via_github_app=dict(id=1144995, slug="chatgpt-codex-connector"))
+        self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
+                author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
+        self.timeline = dict(headRefOid=HEAD, baseRefOid=BASE, isDraft=False, state="OPEN",
+                timelineItems=dict(nodes=[]), lastForce=dict(nodes=[]))
+        self.sent, self.rows = [], []
+        empty = page_of([])
+        self.past = dict(baseRefOid=BASE, headRefOid=HEAD, commits=empty, pushes=empty)
+        self.delta = dict(status="ahead", merge_base_commit=dict(sha=BASE))
+        self.merge = dict(sha=C.merge, parents=[dict(sha=BASE), dict(sha=HEAD)], tree=dict(sha="d" * 40))
+        self.data = {
+            "": repo, PULLS: [self.pr], DETAIL: self.pr,
+            MAIN: dict(object=dict(sha=BASE)),
+            f"/compare/{BASE}...{HEAD}?per_page=1": self.delta,
+            f"/git/commits/{C.merge}": self.merge, f"/git/commits/{HEAD}": dict(sha=HEAD, tree=dict(sha="d" * 40)),
+            NOTES: [self.report], LOG: self.rows,
+        }
+        for fixture in (mocked("remaining", gate.REQUESTS), mocked("deadline", float("inf")),
+                stub("call", self.github), patch("builtins.print"),
+                environ(GITHUB_REPOSITORY=gate.ORG, GITHUB_REF="refs/heads/main",
+                GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=BASE,
+                GITHUB_EVENT_NAME="issue_comment", GITHUB_RUN_NUMBER="1", GH_TOKEN="offline")):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
+        self.routes = partial(override, self.data)
+
+    def moved(self, **fields):
+        return self.pr_at(TIP, **fields)
+
+    def pr_at(self, head, **fields):
+        return dict(self.pr, head=dict(self.pr["head"], sha=head), **fields)
+
+    @contextmanager
+    def track(self, records, *, post_id=None):
+        call = gate.call
+        posts = {head: [] for head in records}
+        targets = {f"repos/{gate.ORG}/statuses/{head}": head for head in records}
+
+        def dispatch(route, req=None):
+            if route not in targets:
+                return call(route, req)
+            head = targets[route]
+            posts[head].append(req)
+            row = dict(req, creator=WRITER, id=post_id or sum(map(len, posts.values())))
+            records[head].insert(0, row)
+            return row
+
+        data = {log_of(head): rows for head, rows in records.items()}
+        with self.routes(data), stub("call", dispatch):
+            yield posts
+
+    def github(self, route, req=None):
+        if route == "graphql":
+            if "ids" in req["variables"]:
+                if self.ancestor is None:
+                    raise TimeoutError
+                return dict(data=dict(nodes=[self.ancestor]))
+            if "beforeCommit" in req["query"]:
+                return {"data": {"repository": {"pullRequest": self.past}}}
+            report = "id" in req["variables"]
+            self.eq(req["variables"], {"id": "summary", "number": 7} if report else {"number": 7})
+            self.assertIn("lastForce:", req["query"])
+            self.eq("node(id:$id)" in req["query"], report)
+            pr = dict(potentialMergeCommit=dict(oid=self.pr.get("merge_commit_sha")))
+            pr.update(copy.deepcopy(self.timeline))
+            return {"data": {"node": copy.deepcopy(self.node) if report else None, "repository": {"pullRequest": pr}}}
+        path = route.removeprefix("repos/shiyi-work/duankou")
+        if req is None:
+            return copy.deepcopy(self.data[path])
+        self.eq(route, f"repos/shiyi-work/duankou/statuses/{HEAD}")
+        self.sent.append(req)
+        self.rows.insert(0, dict(req, id=len(self.sent), creator=WRITER))
+        if len(self.rows) > 100:
+            self.data.setdefault(PAGE_TWO, []).insert(0, self.rows.pop())
+        return self.rows[0]
+
+    def revoked(self, posts, *heads):
+        for head in heads:
+            self.eq(posts[head], [unbound(head)])
+
+    def pending(self):
+        self.eq(self.rows[0]["state"], WAIT)
+
+    def last(self, state, key=C):
+        self.eq(self.sent[-1], key.status(state))
+
+    def single(self, state):
+        self.eq(self.sent, [C.status(state)])
+
+    def marked(self, key=C):
+        self.eq(self.sent, [key.status(WAIT, renew=True)])
+
+    def renewed(self, key=C):
+        self.eq(self.sent[-1], key.status(WAIT, renew=True))
+
+    def neutral(self, expected=True):
+        self.eq(self.sent, [PENDING] if expected else [])
+
+    def suspended(self, number):
+        self.eq(self.sent, [gate.suspended(number, HEAD, BASE, {})])
+
+    def idle(self):
+        self.false(self.sent)
+
+    def states(self, *states):
+        self.eq([s["state"] for s in self.sent], list(states))
+
+    def seed(self, state=OK, **fields):
+        self.rows[:] = [saved(state, **fields)] if state else []
+
+    def expect(self, expected=OK):
+        self.eq(gate.reconcile(7, HEAD), expected)
+
+    def one_of(self, *states):
+        self.assertIn(gate.reconcile(C.number, HEAD), states)
+
+    def rescan(self, *fixtures, code=1, times=1):
+        self.seed()
+        self.scan(code, *fixtures, times=times)
+
+    def stop(self, *fixtures, times=1):
+        self.scan(1, *fixtures, times=times)
+
+    def scan(self, exit_code, *fixtures, times=1):
+        with ExitStack() as stack:
+            for fixture in fixtures:
+                stack.enter_context(fixture)
+            for _ in range(times):
+                self.eq(gate.main(), exit_code)
+
+    def unknown_merge(self):
+        return override(self.pr, UNKNOWN)
+
+    def reset(self, prior=None, **fields):
+        self.sent.clear()
+        self.seed(prior, **fields)
+
+    @contextmanager
+    def scenario(self, initial=None, **params):
+        with self.case(**params):
+            self.reset(initial)
+            yield
+
+    def cases(*, initial=None, **axes):
+        def decorate(test):
+            @wraps(test)
+            def run(self):
+                for values in product(*axes.values()):
+                    params = dict(zip(axes, values))
+                    with self.scenario(initial, **params):
+                        test(self, **params)
+            return run
+        return decorate
+
+    def unchanged(self):
+        self.expect("unchanged")
+
+    def pending_result(self):
+        self.expect(WAIT)
+        self.last(WAIT)
+
+    def renew(self, key=C):
+        self.expect(WAIT)
+        self.renewed(key)
+
+    def rebound(self):
+        self.neutral()
+        self.renew()
+
+    def ignored(self, *, since=None, **fields):
+        if since is not None:
+            self.rows[0]["created_at"] = since
+        self.done(**fields)
+        self.unchanged()
+
+    def still(self, when):
+        self.rows[0]["created_at"] = when
+        self.unchanged()
+
+    def fresh(self, **fields):
+        self.done(**fields)
+        self.expect()
+
+    def test_hidden_summary(self):
+        self.scan(0)
+        self.unchanged()
+        self.single(OK)
+        self.node["isMinimized"] = True
+        self.pending_result()
+
+    def test_wrong_source_or_event(self):
+        for obj, change in [(self.pr, dict(draft=True)), (self.pr, dict(user=dict(OWNER, id=1))),
+                (self.pr["head"], dict(ref="main")), (self.pr["head"], dict(repo=None)),
+                (self.pr["base"], dict(ref="other")), (self.pr, dict(state="closed"))]:
+            with override(obj, change):
+                self.false(gate.eligible(self.pr))
+        for change in [dict(GITHUB_EVENT_NAME="pull_request"), dict(GITHUB_REPOSITORY=gate.PERSONAL),
+                dict(GITHUB_REF="refs/heads/other")]:
+            with override(os.environ, change), self.raises(ValueError):
+                gate.main()
+        self.idle()
+
+    def test_tampered_or_missing_report(self):
+        for obj, change in [(self.report["user"], dict(id=1)), (self.report["performed_via_github_app"], dict(id=1)),
+                (self.node, dict(body="edited")), (self.node, dict(editor=None)),
+                (self.node, dict(editor=dict(databaseId=1))), (self.node, dict(isMinimized=True)),
+                (self.node, dict(author=dict(databaseId=1)))]:
+            with override(obj, change):
+                self.one_of(WAIT, "unchanged")
+        for count in (0, 2):
+            self.data[NOTES] = [self.report] * count
+            self.one_of(WAIT, "unchanged")
+        self.single(WAIT)
+
+    def test_verdict_schema(self):
+        for body in ("👍", summary() * 2, summary().replace("v1 ", "v2 "), summary({}),
+                summary().replace('"status":', '"status":"failed","status":'),
+                summary(dict(CLEAN, commit_sha=BASE)), summary(dict(CLEAN, status="failed")),
+                summary(dict(CLEAN, status="in_progress")), summary(dict(CLEAN, has_any_findings=0))):
+            self.eq(gate.verdict(body, HEAD), WAIT)
+        self.eq(gate.verdict(summary(dict(CLEAN, has_any_findings=True)), HEAD), FAIL)
+        self.bad_security(dict(CLEAN, has_unresolved_findings=True))
+
+    @cases(prior=(None, OK), lost=(False, True, "partial", "empty"))
+    def test_current_failure(self, prior, lost):
+        self.seed(prior, writer=OWNER)
+        self.set_report(summary(dict(CLEAN, has_unresolved_findings=True)))
+        self.scan(int(bool(lost)), self.racing(lost=lost, state=FAIL))
+        expected = C.status(FAIL)
+        expected["target_url"] += "#since-0"
+        self.eq(self.sent, [expected])
+        self.expect("blocked")
+
+    def test_incomplete_candidate(self):
+        for obj, change in [(self.delta, dict(status="diverged")), (self.merge, dict(parents=[])),
+                (self.merge, dict(tree=dict(sha=BASE))), (self.pr, dict(mergeable=None)),
+                (os.environ, dict(GITHUB_SHA=HEAD)),
+                (self.data, {NOTES: None})]:
+            with override(obj, change), self.raises(ValueError):
+                gate.reconcile(7, HEAD)
+        self.idle()
+
+    def test_success_scope(self):
+        self.data[NOTES] = []
+        for base, merge in (("d" * 40, C.merge), (BASE, "e" * 40)):
+            old = Candidate(C.number, base, HEAD, merge)
+            self.seed(key=old)
+            self.renew()
+        legacy = saved(FAIL, OWNER,
+                description=f"Codex failure on PR #7, candidate {C.merge}")
+        self.true(gate.matches(C, legacy))
+        self.false(gate.matches(C, dict(legacy, creator=WRITER)))
+
+    def test_legacy_evidence(self):
+        self.seed(writer=OWNER)
+        self.data[NOTES] = []
+        self.expect(WAIT)
+
+    def test_new_base_requires_review(self):
+        self.seed(key=PEER)
+        self.expect(WAIT)
+        self.still(self.report["updated_at"])
+        self.report["updated_at"] = at("15:00:00")
+        self.unchanged()
+        self.set_report(summary(CLEAN, CLEAN))
+        self.unchanged()
+        self.fresh(when=at("14:59:50.133700"), reason="Manual request")
+
+    def test_unclear_binding(self):
+        for data in ({NOTES: None}, {PULLS: [self.pr, self.other]}):
+            self.rescan(self.routes(data))
+            self.pending()
+
+    def test_trusted_failures(self):
+        self.seed(FAIL, writer=OWNER)
+        self.expect("local")
+        self.idle()
+        other = Candidate(8, BASE, HEAD, "a" * 40)
+        for writer, candidate in ((WRITER, C), (WRITER, ALT), (OWNER, C), (OWNER, other)):
+            self.seed(FAIL, writer=writer, key=candidate)
+            for count in (0, 1):
+                self.data[NOTES] = [self.report] * count
+                self.one_of("blocked", "local")
+        self.idle()
+
+    def set_report(self, body):
+        self.report["body"] = self.node["body"] = body
+
+    def done(self, *, findings=False, when=at("15:11:04.122000"), reason="PR opened"):
+        code = dict(CLEAN, has_any_findings=findings)
+        row = (f'\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="{when}">{when}'
+               f'</relative-time> | `{HEAD[:7]}` | {reason} |')
+        self.set_report(summary(code) + row)
+
+    def early(self, findings=False):
+        self.done(findings=findings, when=EARLY)
+
+    def after_switch(self, candidate):
+        self.early()
+        self.scan(0)
+        self.renewed(candidate)
+        self.late_summary()
+
+    def late_summary(self):
+        self.still(CUTOFF)
+        self.fresh()
+
+    def stale_failure(self):
+        self.ignored(findings=True, when=EARLY)
+        self.fresh()
+
+    def replays(self):
+        self.rows[0]["created_at"] = CUTOFF
+        self.ignored(findings=False, when=EARLY)
+        self.stale_failure()
+
+    def restore_sha(self):
+        self.pr["merge_commit_sha"] = C.merge
+
+    def switch(self):
+        new = ALT
+        self.pr["merge_commit_sha"] = new.merge
+        self.data[f"/git/commits/{new.merge}"] = dict(self.merge, sha=new.merge)
+        return new
+
+    def test_late_summary(self):
+        with self.routes({NOTES: []}):
+            self.expect(WAIT)
+            self.single(WAIT)
+        self.renew(self.switch())
+        self.ignored(since=AFTER_REVIEW)
+
+    def test_replayed_renewal(self):
+        self.seed()
+        new = self.switch()
+        self.early()
+        self.expect(WAIT)
+        self.rows[0]["created_at"] = CUTOFF
+        self.fresh()
+        self.early()
+        self.expect(WAIT)
+        self.last(WAIT, new)
+        self.still(LATE)
+        self.stale_failure()
+        self.stop(fault_at("receipt"))
+        self.last(WAIT, new)
+        self.ignored(when=EARLY)
+        self.done(findings=True)
+        self.expect(FAIL)
+        self.expect("blocked")
+
+    def test_paginated_renewal(self):
+        marker = renewal()
+        self.rows[:] = [saved(WAIT)] + [dict(context="PEER")] * 99
+        self.data[PAGE_TWO] = [
+            marker, dict(marker, creator=OWNER, created_at=EARLY),
+            dict(marker, **PEER.status(WAIT, renew=True), created_at=EARLY),
+            dict(marker, created_at=NOON)]
+        for when in ("bad", EARLY, at("14:00:00.999000")):
+            self.ignored(when=when)
+        self.done()
+        with override(marker, created_at=None):
+            self.unchanged()
+        self.expect()
+
+    def test_page_two_race(self):
+        transitions = [saved(WAIT, key=c, renew=True) for c in (PEER, ALT)]
+        transitions.append(dict(PENDING, creator=WRITER))
+        for transition, state, dirty in product(transitions, (OK, WAIT), (True, False)):
+            self.rows[:] = [saved(state)] + [dict(context="other")] * 99
+            self.data[PAGE_TWO] = [
+                dict(transition, created_at=CUTOFF), renewal(NOON)]
+            self.early(dirty)
+            self.renew()
+            self.replays()
+
+    def test_lost_ack_after_switch(self):
+        self.early()
+        marker = renewal(key=ALT)
+        self.stop(self.racing(marker, lost=True))
+        self.eq(self.sent[0], C.status(OK))
+        self.assertIn(marker, self.rows)
+        self.renewed()
+        self.unchanged()
+        self.replays()
+
+    def test_stale_after_error(self):
+        self.stop(self.routes({NOTES: None}), times=2)
+        self.single(WAIT)
+        self.after_switch(self.switch())
+
+    def test_tree_timeout(self):
+        self.stop(fault_at("verify_tree"))
+        self.single(WAIT)
+        self.expect()
+
+    def test_first_error_move(self):
+        self.stop(fault_at("receipt", self.switch))
+        self.marked(gate.candidate(7))
+        self.ignored(since=LATE)
+
+    def test_review_after_unknown_candidate(self):
+        self.stop(self.unknown_merge())
+        self.states(WAIT)
+        self.renew()
+
+    def test_lost_candidate_blocks_stale_success(self):
+        self.seed()
+        self.switch()
+
+        self.stop(fault_at("verify_tree", lambda: self.pr.update(UNKNOWN)))
+        self.pr.update(mergeable=True, merge_commit_sha=C.merge)
+        self.renew()
+
+    def seen_on_retry(self, findings):
+        self.seed(WAIT)
+        new = self.switch()
+        self.early(findings)
+        self.stop(fault_at("candidate"), times=2)
+        self.marked(new)
+        self.restore_sha()
+        self.renew()
+        self.late_summary()
+
+    def test_retry_switch_rejects_old_success(self):
+        self.seen_on_retry(False)
+
+    def test_retry_switch_rejects_old_failure(self):
+        self.seen_on_retry(True)
+
+    @cases(initial=WAIT, findings=BOOL)
+    def test_unknown_peer_merge(self, findings):
+        other = dict(self.other, **UNKNOWN)
+        self.early(findings)
+        self.stop(self.routes({"/pulls/8": other, PULLS: [other]}), times=2)
+        self.suspended(8)
+        self.renew()
+        self.late_summary()
+
+    def test_pending_unknown_merge(self):
+        for renew in BOOL:
+            self.seed(WAIT, renew=renew, created_at=CUTOFF)
+            self.stop(self.unknown_merge())
+            self.idle()
+            self.early()
+            self.expect("unchanged" if renew else OK)
+            self.sent.clear()
+
+    def test_unknown_merge_rejects_old_base(self):
+        old = Candidate(C.number, "e" * 40, HEAD, C.merge)
+        self.seed(WAIT, key=old)
+        self.stop(self.unknown_merge())
+        self.suspended(7)
+
+    def share_head(self):
+        self.data[PULLS].append(self.other)
+        self.data["/pulls/8"] = self.other
+
+    def test_shared_marker(self):
+        self.share_head()
+        for prior in (None, WAIT, OK):
+            with self.scenario(prior, prior=prior):
+                self.stop(times=2)
+                self.neutral()
+                self.false(gate.matches(C, self.rows[0]))
+
+    def test_shared_switch_rejects_old_receipt(self):
+        self.seed()
+        self.share_head()
+        self.stop()
+        self.switch()
+        self.stop()
+        self.data[PULLS].pop()
+        self.restore_sha()
+        self.early()
+        self.renew()
+        self.still(CUTOFF)
+        self.stale_failure()
+
+    @cases(prior=(None, WAIT))
+    def test_unknown_ownership(self, prior):
+        self.reset(prior)
+        self.switch()
+        self.scan_revoke(1, fault_at("unique_head"))
+        self.restore_sha()
+        self.renew()
+
+    @cases(prior=(WAIT, OK, None))
+    def test_switch_before_base_timeout(self, prior):
+        def restore_merge():
+            if self.pr["merge_commit_sha"] != C.merge:
+                self.restore_sha()
+                raise TimeoutError
+            return DEFAULT
+
+        self.reset(prior)
+        self.switch()
+        self.stop(replies({MAIN: repeat(restore_merge)}))
+        self.marked()
+        self.ignored(since=LATE)
+
+    def test_missing_detail(self):
+        self.rescan(self.details_at(then=TimeoutError))
+        self.rebound()
+
+    @cases(switched_at=(1, 2, 3))
+    def test_unconfirmed_retry(self, switched_at):
+        self.reset(OK if switched_at < 3 else WAIT)
+        self.early()
+        unknown = dict(self.pr, **UNCONFIRMED)
+        self.stop(read_once(DETAIL, switched_at, unknown))
+        self.renewed()
+        self.replays()
+
+    @cases(initial=WAIT, merge=(C.merge, "f" * 40))
+    def test_retry_list_vs_prior_binding(self, merge):
+        listed = dict(self.pr, merge_commit_sha=merge)
+        with self.unknown_merge(), read_once(PULLS, 2, [listed]) as calls:
+            self.stop()
+        self.eq(sum(call.args == (PULLS,) for call in calls.call_args_list), 2)
+        self.neutral(expected=merge != C.merge)
+        self.expect(OK if merge == C.merge else WAIT)
+
+    def test_list_only_switch(self):
+        self.rescan(self.routes({PULLS: [self.alternate]}))
+        self.eq(self.sent[-1]["state"], WAIT)
+        self.assertNotEqual(self.sent[-1], C.status(WAIT))
+        self.one_of(WAIT, "unchanged")
+        self.renewed()
+
+    def test_list_error_leaves_owner_unknown(self):
+        self.rescan(fault_at("receipt"), fault_at("unique_head"))
+        self.rebound()
+
+    def test_context_case(self):
+        for creator in (WRITER, OWNER):
+            self.seed(FAIL, writer=creator, context=gate.CONTEXT.lower())
+            self.one_of("blocked", "local")
+        self.seed(WAIT, renew=True, context=gate.CONTEXT.upper(), created_at=LATE)
+        self.ignored()
+        self.idle()
+
+    @cases(initial=OK, head=(OMITTED, None, "e" * 40), page=(1, 2))
+    def test_empty_history_source(self, head, page):
+        changed = with_field(self.past, "headRefOid", head)
+        first = dict(self.past, commits=page_of([], "more"))
+        pages = iter([first, changed] if page == 2 else [changed])
+
+        def api(route, req=None):
+            if is_past(route, req):
+                return {"data": {"repository": {"pullRequest": next(pages)}}}
+            return self.github(route, req)
+
+        self.stop(stub("call", api))
+        self.rebound()
+
+    def test_history_move(self):
+        self.rescan(self.stale(failed_by=OWNER), override(self.past, headRefOid=HEAD))
+        self.rebound()
+
+    def test_summary_detects_transient_head(self):
+        self.rescan(self.stale(failed_by=dict(OWNER, id=0)), mocked("verify_tree"))
+        self.neutral()
+
+    def test_independent_timeouts(self):
+        self.seed()
+        with self.stale(failed_by=OWNER) as pr:
+            lost = Candidate(7, BASE, "9" * 40, C.merge)
+            with replies({log_of(lost.head): repeat(TimeoutError)}), self.raises(ValueError):
+                gate.withdraw(pr, lost, rechecked=C, shared=True)
+        self.neutral()
+
+    def test_explicit_negative(self):
+        item = dict(context=gate.CONTEXT.lower(), state="PENDING")
+        for items in ([item], [], [dict(item, state="SUCCESS")], [item, item], [{}]):
+            self.eq(gate.priority(dict(status=dict(contexts=items))) is None, items == [item])
+
+    def long_history(self):
+        nodes = [dict(commit=dict(oid=f"{i:040x}")) for i in range(101)]
+        self.past["commits"] = page_of(nodes)
+        for row in nodes:
+            self.data[log_of(row["commit"]["oid"])] = []
+        return nodes
+
+    def test_draft_scans_later_history(self):
+        head = self.long_history()[-1]["commit"]["oid"]
+        with override(self.pr, draft=True), self.track({head: [saved()]}) as posts:
+            self.stop()
+            self.scan(0)
+            self.revoked(posts, head)
+        self.true(all(s["state"] == WAIT for s in self.sent))
+
+    def test_blocked_draft_rotation(self):
+        head = self.long_history()[-1]["commit"]["oid"]
+        for draft, writer in ((True, WRITER), (False, OWNER)):
+            self.reset(FAIL, writer=writer, key=ALT)
+            with override(self.pr, draft=draft), self.track({head: [saved()]}) as posts:
+                for i in ("1", "2"):
+                    self.stop(environ(GITHUB_RUN_NUMBER=i))
+                self.true(posts[head])
+            self.idle()
+
+    def test_bounded_fallback(self):
+        nodes = self.long_history()
+        self.seed(FAIL, key=PEER)
+        self.stop()
+        self.true(all(s["state"] == WAIT for s in self.sent))
+        self.stop(override(self.rows[1], creator=OWNER))
+        lost = nodes[0]["commit"]
+        with self.track({lost["oid"]: [saved()]}) as posts:
+            self.scan(0)
+            self.true(posts[lost["oid"]])
+        lost["node"] = "prior"
+        status = dict(contexts=[dict(context=gate.CONTEXT, state="SUCCESS")])
+        other = nodes[-1]["commit"]
+        other["status"] = status
+        for self.ancestor in (None, lost, dict(lost, status=dict(contexts=[dict(state="SUCCESS")]))):
+            with self.track({h["oid"]: [saved()] for h in (other, lost)}) as posts:
+                self.stop()
+                self.true(all(posts.values()))
+        self.ancestor = dict(lost, status=dict(contexts=[dict(context="CI", state="SUCCESS")]))
+        self.scan(0, replies({log_of(nodes[40]["commit"]["oid"]): repeat(TimeoutError)}))
+        self.ancestor = dict(lost, status=status)
+        with self.track({lost["oid"]: [saved()]}) as posts:
+            self.scan(0)
+            self.revoked(posts, lost["oid"])
+        self.renewed()
+        self.replays()
+
+    def test_low_budget_does_not_publish_success(self):
+        with mocked("remaining", 10), self.raises(ValueError):
+            self.expect()
+        self.idle()
+
+    def meter(self, respond=None, *, commits=None, pushes=None, enforce=True, calls=None, noise=0):
+        def counted(route, req=None):
+            if enforce and gate.remaining <= 0:
+                raise ValueError("exhausted")
+            gate.remaining -= 1
+            if calls is not None:
+                calls.append(route)
+            if is_past(route, req):
+                for field, nodes, size in (("commits", commits, 100), ("pushes", pushes, 20)):
+                    if nodes is not None:
+                        self.past[field] = page_for(nodes, req["variables"], field, size)
+            if noise and LOG in route:
+                return self.noisy(route, noise)
+            return (respond or self.github)(route, req)
+
+        return stub("call", counted)
+
+    def noisy(self, route, count):
+        other = [dict(context=str(i)) for i in range(count)]
+        return (self.rows[:-1] + other + self.rows[-1:])[self.page(route)]
+
+    def page(self, route):
+        start = (int(route.partition("&page=")[2] or 1) - 1) * 100
+        return slice(start, start+100)
+
+    def comparison(self, commits, total=None):
+        count = len(commits) if total is None else total
+        return dict(base_commit=dict(sha=BASE), commits=commits, total_commits=count)
+
+    def compare_path(self, tip):
+        return f"/compare/{BASE}...{tip}?per_page=100&page=1"
+
+    def test_comment_budget(self):
+        for page in range(1, 20):
+            path = NOTES if page == 1 else f"{NOTES}&page={page}"
+            self.data[path] = [dict(user=OWNER, id=page)] * 100
+        self.data[NOTES + "&page=20"] = [self.report]
+        requests = []
+        with self.meter(calls=requests), mocked("remaining", 220):
+            self.expect()
+            before_post = requests.index(f"repos/{gate.ORG}/statuses/{HEAD}")
+            self.true(len(requests) - before_post > 25)
+            self.reset()
+            gate.remaining = before_post + 25
+            with self.raises(ValueError):
+                self.expect()
+            self.idle()
+
+    def add_peer(self, pr, rows):
+        self.data[PULLS].append(pr)
+        self.data[f"/pulls/{pr['number']}"] = pr
+        self.data[log_of(pr["head"]["sha"])] = rows
+
+    def external(self, count, draft):
+        self.data[PULLS] = [self.pr]
+        for n in range(10, 10 + count):
+            head = f"{1000+n:040x}"
+            pr = self.pr_at(head, number=n, user=dict(OWNER, id=n), draft=draft)
+            self.add_peer(pr, [])
+
+    def test_external_pull_budget(self):
+        self.external(30, False)
+        with mocked("retire_previous", wraps=gate.retire_previous) as history:
+            self.scan(0)
+            history.assert_called_once_with(self.pr, 2)
+        self.single(OK)
+
+    def test_large_queue(self):
+        self.external(94, True)
+        self.scan(0, self.meter(), environ(GITHUB_RUN_NUMBER="2"))
+        self.last(OK)
+
+    @cases(page=(1, 3, 5), length=(112, 150, 300))
+    def test_long_tail(self, page, length):
+        self.tail(page, length)
+
+    def test_no_merge_tail(self):
+        self.pr.update(UNKNOWN)
+        self.tail(1, 300)
+
+    def test_ancestor_tail(self):
+        self.past["commits"] = page_of([dict(commit=dict(oid=TIP, status=None))])
+        self.data[log_of(TIP)] = []
+        self.data[LOG + "&page=201"] = []
+        self.tail(5, 200)
+
+    def tail(self, page, length):
+        self.data[NOTES] = []
+        for i in range(1, length + 1):
+            rows = [dict(context=str(i))] * 100
+            if i == page:
+                rows[0] = saved()
+            self.data[LOG + (f"&page={i}" if i > 1 else "")] = rows
+        self.stop(self.meter())
+        self.neutral()
+
+    def test_external_revocation(self):
+        self.pr["user"] = dict(OWNER, id=1)
+        self.seed(key=PEER)
+        self.scan(0, self.meter(noise=500))
+        self.neutral()
+
+    def test_prior_owner(self):
+        former = TIP
+        old = dict(oid=former, status=None)
+        tip = dict(oid="9" * 40, status=dict(contexts=[dict(context=gate.CONTEXT, state="PENDING")]))
+        for field, node in (("commits", dict(commit=old)), ("pushes", dict(id="force", beforeCommit=old)),
+                ("pushes", dict(id="force", beforeCommit=tip))):
+            def api(route, req=None):
+                if "/compare/" in route and "per_page=100" in route:
+                    heads = [former, tip["oid"]] if node["beforeCommit"] == tip else [former]
+                    return self.comparison([dict(sha=h) for h in heads])
+                if is_past(route, req):
+                    cursor = req["variables"].get(field)
+                    if not cursor:
+                        page = page_of([], "more")
+                        return {"data": {"repository": {"pullRequest": {**self.past, field: page}}}}
+                    self.eq(cursor, "more")
+                return self.github(route, req)
+
+            for number, state in ((7, OK), (8, OK), (7, FAIL)):
+                with self.case(field=field, number=number, state=state):
+                    binding = MOVED if number == 7 else PEER_MOVED
+                    records = [saved(state, key=binding)]
+                    page = page_of([node])
+                    tracking = self.track({former: records}, post_id=88)
+                    with override(self.past, {field: page}), stub("call", api), tracking as posts:
+                        self.scan(0, times=2)
+                    expected = [unbound(former)] if number == 7 and state == OK else []
+                    self.eq(posts[former], expected)
+
+    def test_ancestor_timeout_allows_revocation(self):
+        self.past["pushes"] = page_of([dict(id="force", beforeCommit=dict(oid=TIP))])
+        first = dict(base_commit=dict(sha=BASE), total_commits=3, commits=[dict(sha="1" * 40)])
+        records = {c: [saved()] for c in [TIP, "1" * 40]}
+        with self.track(records) as posts, self.routes({self.compare_path(TIP): first}):
+            self.stop()
+        self.revoked(posts, *records)
+
+        with mocked("remaining", 90), mocked("read") as read:
+            list(gate.previous_heads(self.pr, []))
+            read.assert_not_called()
+
+    @cases(case=((130, 0, 12, 0), (3, 7, 1, 0), (130, 12, 20, 0), (3, 7, 3, 500), (24, 7, 4, 300)))
+    def test_force_push_budget(self, case):
+        count, drafts, rounds, noise = case
+        self.external(drafts, True)
+        tips = [f"{i:040x}" for i in range(count)]
+        calls = []
+        for tip in tips:
+            heads = [TIP, tip] if tip == tips[-1] else [tip]
+            self.data[self.compare_path(tip)] = self.comparison([dict(sha=h) for h in heads])
+            self.data[log_of(tip)] = []
+
+        nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips]
+        tracking = self.track({TIP: [saved()]})
+        with tracking as posts, self.meter(gate.call, pushes=nodes, calls=calls, noise=noise):
+            for run in range(1, rounds + 1):
+                with environ(GITHUB_RUN_NUMBER=str(run)):
+                    if gate.main() == 0:
+                        break
+                self.pending()
+            covered = {r.split("...")[1][:40] for r in calls if "/compare/" in r and "per_page=100" in r}
+            self.eq(covered, set(tips))
+            self.revoked(posts, TIP)
+            self.last(OK)
+
+    def test_draft_refresh(self):
+        head = TIP
+        rows = [saved(id=70)] + [dict(context="CI", id=i) for i in range(500)]
+        clue = dict(context=gate.CONTEXT, state="SUCCESS", targetUrl=rows[0]["target_url"])
+        old = dict(oid=head, status=dict(contexts=[clue]))
+        self.past["commits"] = page_of([dict(commit=old)])
+
+        def statuses(route, req):
+            if log_of(head) in route:
+                return rows[self.page(route)]
+            return dispatch(route, req)
+
+        with override(self.pr, draft=True), self.track({head: rows}) as posts:
+            dispatch = gate.call
+            with self.meter(statuses, enforce=False):
+                self.stop()
+                self.revoked(posts, head)
+                self.true(gate.batch_suffix(self.rows[0]))
+                rows.insert(0, saved(id=71))
+                self.scan(0)
+                self.eq(posts[head], [unbound(head)] * 2)
+
+    def test_foreign_status_budget(self):
+        small = product([0], (4, 22, 32))
+        large = product((16, 101), (100, 130, 136, 160, 165, 169, 300))
+        for size, count in chain(small, large):
+            self.reset()
+            self.foreign_history(size, count)
+
+    def foreign_history(self, size, count, *, explicit=False):
+        nodes = [] if explicit else self.long_history()[:size]
+        record = saved(key=PEER)
+        for i in range(count):
+            head = f"{i if explicit else i+1000:040x}"
+            clue = dict(context=gate.CONTEXT, state="SUCCESS")
+            if explicit:
+                clue.update(targetUrl=record["target_url"])
+            nodes.append(dict(commit=dict(oid=head, status=dict(contexts=[clue]))))
+            self.data[log_of(head)] = [record.copy()]
+
+        def crowded(route, req):
+            if count in (4, 22, 32, 100) and "/statuses?" in route and LOG not in route:
+                path, _, page = route.partition("&page=")
+                if page == ("40" if count == 4 else "5"):
+                    return self.github(path)
+                return [dict(context=page or "other")] * 100
+            if count in (4, 22, 32, 136) and NOTES in route:
+                if route.endswith("&page=17" if count == 22 else "&page=4"):
+                    return [self.report]
+                return [dict(user=OWNER, id=route)] * 100
+            if count == 130 and LOG in route:
+                return self.noisy(route, 400)
+            return self.github(route, req)
+
+        counted = self.meter(crowded, commits=nodes)
+        if explicit:
+            self.scan(0, counted)
+            self.single(OK)
+            return
+        with counted:
+            for _ in range(30):
+                if gate.main() == 0:
+                    break
+                self.pending()
+            self.last(OK)
+            self.true(gate.remaining > 0)
+
+    def test_foreign_bindings(self):
+        self.foreign_history(0, 250, explicit=True)
+
+    @cases(prior=(None, OK, WAIT, FAIL), budget=(18, 70, 120, 127))
+    def test_deferred_history(self, prior, budget):
+        self.reset(prior, renew=prior == WAIT, created_at=NOON)
+        self.done()
+        with self.meter(commits=self.long_history()):
+            self.stop(mocked("REQUESTS", budget))
+            self.eq(self.sent, [] if prior in (FAIL, WAIT) else [C.status(WAIT)])
+            if prior != FAIL:
+                self.stop(times=2)
+                self.scan(0)
+                self.last(OK)
+
+    @cases(draft=BOOL, count=(1, 9))
+    def test_queue_revocation(self, draft, count):
+        self.past["headRefOid"] = HEAD
+        self.seed()
+        peers = {}
+        self.data[PULLS] = [self.pr]
+        for n in range(8, 8 + count):
+            head = TIP if n == 8 else f"{n:040x}"
+            peer = Candidate(n, BASE, head, MOVED.merge)
+            peers[head] = [saved(key=peer)]
+            pr = self.pr_at(head, number=n, draft=draft, merge_commit_sha=peer.merge)
+            self.add_peer(pr, peers[head])
+        calls = []
+
+        def crowded(route, req):
+            if is_past(route, req):
+                n = req["variables"]["number"]
+                self.past["headRefOid"] = self.data[f"/pulls/{n}"]["head"]["sha"]
+            if LOG in route:
+                return self.noisy(route, 300)
+            if "/issues/7/comments" in route:
+                return [dict(user=OWNER, id=len(calls))] * 100
+            return dispatch(route, req)
+
+        with self.track(peers) as posts:
+            dispatch = gate.call
+            self.stop(self.meter(crowded, calls=calls))
+        self.true(len(calls) <= gate.REQUESTS)
+        for n, head in enumerate(peers, 8):
+            peer = Candidate(n, BASE, head, MOVED.merge)
+            self.eq(posts[head], [unbound(head) if draft else peer.status(WAIT)])
+        self.eq(self.sent[-1]["state"], WAIT)
+
+    def test_missing_counts_keep_revocations(self):
+        self.seed(FAIL)
+        tip = TIP
+        self.past["pushes"] = page_of([dict(id="f", beforeCommit=dict(oid=tip))])
+        for page in ({}, dict(total_commits=None)):
+            self.data[self.compare_path(tip)] = page
+            with self.track({tip: [saved()]}) as posts:
+                self.stop()
+                self.revoked(posts, tip)
+        self.idle()
+
+    def test_nested_rotation_and_costly_tips(self):
+        cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
+                (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
+                (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1),
+                (1, 14001, 280, False, 1), (1, 26, 32, True, 1), (1, 26, 8, False, 1), (1, 10, 8, False, 1)]
+        for case in cases:
+            self.nested_rotation(*case)
+
+    def nested_rotation(self, total, count, rounds, blocked, peers):
+        tips = [f"{i:040x}" for i in range(total)]
+        status = dict(contexts=[dict(context=gate.CONTEXT, state="PENDING")])
+        nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
+        seen, ids, clues = set(), {}, {}
+        self.reset(FAIL if blocked else None)
+
+        def api(route, req):
+            if route == "graphql" and "ids" in req["variables"]:
+                batch = req["variables"]["ids"]
+                self.true(len(batch) <= 100)
+                return dict(data=dict(nodes=[dict(oid=h, status=clues.get(h)) for h in batch]))
+            if "/compare/" in route and "per_page=100" in route:
+                tip = route.split("...")[1][:40]
+                page = [dict(sha=h, node_id=h) for h in ids[tip][self.page(route)]]
+                return self.comparison(page, count)
+            if not blocked and LOG in route:
+                page = self.page(route)
+                return [dict(r, id=len(self.sent)-i, creator=WRITER)
+                        for i, r in enumerate(reversed(self.sent)) if page.start <= i < page.stop]
+            if "/statuses?" in route:
+                h = route.split("/")[-2]
+                if count in (10, 26) and h in clues:
+                    path, _, page = route.partition("&page=")
+                    if page != ("20" if count == 10 else "9"):
+                        return [dict(context=page or "other")] * 100
+                    route = path
+                seen.add(h)
+            return dispatch(route, req)
+
+        for i, tip in enumerate(tips):
+            ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
+            for head in ids[tip]:
+                self.data[log_of(head)] = []
+        if count in (267, 26, 10):
+            for h in ids[tips[0]][:165 if count == 267 else count-2]:
+                clues[h] = dict(contexts=[dict(context=gate.CONTEXT, state="SUCCESS", targetUrl=None)])
+                self.data[log_of(h)] = [saved(key=PEER)]
+        lost = ids[tips[-1]][-2]
+        with self.track({lost: [saved()]}) as posts:
+            dispatch = gate.call
+            budget = 176 if count in (1186, 2601) else 240
+            pulls = [self.pr, self.moved(number=8)][:peers]
+            history = self.meter(api, pushes=nodes, enforce=False)
+            with history, mocked("REQUESTS", budget), self.routes({PULLS: pulls}):
+                # 仅首位有足够额度，按实际排首位的序号核验。
+                for run in range(1, rounds+1, peers):
+                    with environ(GITHUB_RUN_NUMBER=str(run)):
+                        if not gate.main() and not blocked:
+                            break
+                    self.true(gate.remaining >= 0)
+            self.revoked(posts, lost)
+            self.true(all(set(group[:-1]) <= seen for group in ids.values()))
+            self.eq(self.rows[0]["state"], FAIL if blocked else OK)
+
+    def test_timeout_after_write_and_source_move(self):
+        moved = self.moved()
+        routes = {DETAIL: chain([DEFAULT] * 2, repeat(TimeoutError)), PULLS: iter([[self.pr], [self.pr], [moved]])}
+        self.stop(replies(routes))
+        self.states(OK, WAIT)
+
+    def test_history_moves(self):
+        first, other = "9" * 40, "8" * 40
+        self.seed()
+        self.past["commits"] = page_of([dict(commit=dict(oid=h)) for h in (first, TIP)])
+        views = iter([self.pr_at(other), self.moved()])
+        self.data[DETAIL] = self.moved(merge_commit_sha=MOVED.merge)
+
+        def moving(route, req=None):
+            if route == f"repos/{gate.ORG}" + DETAIL:
+                return next(views, self.data[DETAIL])
+            return self.github(route, req)
+
+        records = {first: [saved()], TIP: [saved(key=MOVED)], other: [saved()]}
+        with stub("call", moving), self.track(records) as posts:
+            self.stop()
+        self.neutral()
+        self.revoked(posts, *records)
+
+    def test_move_page_two(self):
+        old = "9" * 40
+        self.seed()
+        self.data[DETAIL] = self.moved(merge_commit_sha=MOVED.merge)
+        page = page_of([dict(commit=dict(oid=old))], "more")
+
+        def moving(route, req=None):
+            if is_past(route, req):
+                self.past["commits"] = page
+                if req["variables"]["commits"]:
+                    self.past["headRefOid"] = TIP
+            return self.github(route, req)
+
+        records = {old: [saved()], TIP: [saved(key=MOVED)]}
+        with stub("call", moving), self.track(records) as posts:
+            self.stop()
+        self.revoked(posts, old)
+        self.neutral()
+        self.eq(posts[TIP][-1]["state"], WAIT)
+
+    def test_renewal_error(self):
+        for lost in BOOL:
+            self.reset()
+            self.stop(self.racing(renewal(LATE, id=44), lost=lost), fault_at("withdraw"))
+            self.renewed()
+
+    def test_unknown_history_blocks_approval(self):
+        for field, key in (("commits", "commit"), ("pushes", "beforeCommit")):
+            self.reset(OK)
+            page = page_of([{key: None}])
+            self.stop(override(self.past, {field: page}))
+            self.neutral()
+
+    def details_at(self, *items, then=DEFAULT):
+        return replies({DETAIL: chain(items, repeat(then))})
+
+    def test_retirement_snapshot(self):
+        commits = []
+        for k, writer in (("e", WRITER), ("9", OWNER)):
+            former = Candidate(7, BASE, k * 40, "d" * 40)
+            commit = dict(oid=former.head, status=dict(contexts=[dict(context=gate.CONTEXT, state="SUCCESS")]))
+            commits.append(dict(commit=commit))
+            self.data[log_of(former.head)] = [saved(writer=writer, key=former)]
+        self.data[PULLS] = [dict(self.pr, merge_commit_sha=None)]
+        first = dict(self.pr)
+        new = self.switch()
+
+        self.past["commits"] = page_of(commits)
+        self.seed(key=new)
+        self.done()
+        checks = self.details_at(self.pr, dict(first, mergeable=None))
+        self.stop(checks, mocked("revoke"))
+        self.assertNotEqual(self.rows[0]["state"], OK)
+
+        snapshots = [first, dict(first, mergeable=None), dict(first, **UNKNOWN)]
+        for snapshot, findings, count in product(snapshots, BOOL, (1, 2)):
+            self.past["commits"] = page_of(commits[:count])
+            self.done(findings=findings)
+            self.reset()
+            details = [snapshot] * (count if snapshot is first else 1)
+            with self.details_at(*details), mocked("revoke") as revoke:
+                self.stop()
+                self.eq(revoke.call_count, count)
+            self.marked(new)
+            self.replays()
+
+        with stub("revoke", [TimeoutError, None]) as revoke:
+            self.stop()
+            self.eq(revoke.call_count, 2)
+
+    def test_shared_failure(self):
+        self.share_head()
+        for creator in (WRITER, OWNER):
+            self.seed(FAIL, writer=creator)
+            self.stop()
+        self.idle()
+
+    def test_first_error_race(self):
+        self.stale_run()
+        self.stop(fault_at("verify_tree"), stub("latest", [None, saved(FAIL, OWNER)]))
+        self.idle()
+
+    def test_obsolete_failure_allows_new_review(self):
+        other_base = Candidate(7, "9" * 40, HEAD, "a" * 40)
+        for old, dirty in product((PEER, other_base), BOOL):
+            self.reset(FAIL, key=old)
+            self.done(findings=dirty)
+            self.renew()
+            self.still(AFTER_REVIEW)
+            self.rows[0]["created_at"] = at("15:00:00")
+            self.fresh()
+
+    def test_failure_round_trip(self):
+        self.done()
+        for top, old, state in product((ALT, PEER), (C, ALT), (WAIT, OK)):
+            self.reset(state, key=top)
+            self.rows.extend([dict(context="other")] * 99)
+            self.data[PAGE_TWO] = [saved(FAIL, key=old)]
+            self.expect(FAIL)
+            self.single(FAIL)
+            self.expect("blocked")
+            self.eq(gate.blocker(ALT, list(gate.history(C))), "blocked")
+
+    def test_binding_during_recalc(self):
+        for prior in (C, ALT):
+            self.seed(key=prior)
+            self.stop(self.unknown_merge())
+            self.last(WAIT, prior)
+            self.expect(OK if prior == C else WAIT)
+        bad = saved(writer=dict(WRITER, id=5))
+        self.assertNotEqual(gate.suspended(7, HEAD, BASE, bad), C.status(WAIT))
+
+    def bad_security(self, security):
+        self.eq(gate.verdict(summary(CLEAN, security), HEAD), WAIT)
+
+    def security_case(self, security, expected):
+        body = summary(security=security)
+        self.set_report(body)
+        self.eq(gate.verdict(body, HEAD), expected)
+        self.expect(expected)
+        self.single(expected)
+
+    @cases(security=(OMITTED, None, DISABLED, CLEAN))
+    def test_security_review(self, security):
+        if security is None:
+            self.seed()
+        self.security_case(security, WAIT if security in (OMITTED, None) else OK)
+
+    def test_invalid_security_stays_pending(self):
+        for bad in ({}, dict(DISABLED, extra=None), {"status": None}, [], False,
+                dict(CLEAN, status=None), dict(DISABLED, has_unresolved_findings=True),
+                dict(CLEAN, status=""), dict(CLEAN, status=1), dict(CLEAN, status="running")):
+            self.bad_security(bad)
+
+    def test_transient_error_reuses_review(self):
+        self.rescan(self.routes({NOTES: None}))
+        self.pending()
+        self.expect()
+
+    def test_missing_summary_revokes_success(self):
+        for body in ("", summary(dict(CLEAN, status="running")), summary({})):
+            self.set_report(body)
+            self.seed()
+            self.pending_result()
+
+    def test_stuck_page(self):
+        with mocked("read", return_value=[self.report] * 100) as read, self.raises(ValueError):
+            list(gate.pages("/test"))
+        self.eq(read.call_count, 2)
+
+    def test_invalid_security_retries(self):
+        dirty = dict(CLEAN, has_any_findings=True)
+        for security in (OMITTED, None, {}, dict(status=None), dict(CLEAN, status=None),
+                dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=BASE)):
+            with self.scenario(security=security):
+                self.set_report(summary(dirty, security))
+                self.expect(WAIT)
+                self.set_report(summary())
+                self.expect()
+                self.eq(self.sent, [C.status(WAIT), C.status(OK)])
+        for security in (DISABLED, CLEAN):
+            self.eq(gate.verdict(summary(dirty, security), HEAD), FAIL)
+
+    @cases(key=("has_any_findings", "has_unresolved_findings"),
+           value=(0, 1, "false", "true", None, OMITTED, False, True))
+    def test_security_flags(self, key, value):
+        self.security_case(with_field(CLEAN, key, value), OK if value is False else WAIT)
+
+    def stale_run(self):
+        self.stop(environ(GITHUB_SHA="e" * 40))
+
+    def test_stale_run(self):
+        self.seed()
+        self.stale_run()
+        self.idle()
+
+    def test_paged_withdrawal(self):
+        self.data[PULLS] = [self.pr_at("f" * 40, draft=True)] * 100
+        self.data[PULLS + "&page=2"] = [self.pr]
+        self.data[log_of('f' * 40)] = []
+        self.rows[:] = [dict(context="other")] * 100
+        self.data[PAGE_TWO] = [saved()]
+        self.data[NOTES] = None
+        self.stop()
+        self.eq(self.sent[-1]["state"], WAIT)
+
+    def change_after_receipt(self, change):
+        receipt = gate.receipt
+
+        def change_after_read(candidate):
+            result = receipt(candidate)
+            change()
+            return result
+
+        self.rescan(stub("receipt", change_after_read))
+
+    def test_deleted_receipt(self):
+        self.change_after_receipt(lambda: self.data.update({NOTES: []}))
+        self.single(WAIT)
+
+    def test_recheck_owner(self):
+        self.change_after_receipt(self.switch)
+        self.marked(gate.candidate(7))
+        self.restore_sha()
+        self.rescan(mocked("unique_head", return_value=False))
+        self.eq(self.sent[-1], PENDING)
+
+    @cases(case=((OK, 1), (WAIT, 1), (WAIT, 2), (None, 1)))
+    def test_recheck_round_trip(self, case):
+        prior, count = case
+        sequence = [C] * count + [ALT]
+        self.reset(prior)
+        self.early()
+        self.stop(stub("candidate", sequence))
+        expected = [C.status(OK)] if len(sequence) == 3 else []
+        self.eq(self.sent, expected + [C.status(WAIT, renew=True)])
+        self.replays()
+
+    def test_recheck_switch(self):
+        self.rescan(stub("candidate", [C, ALT]), self.unknown_merge())
+        self.suspended(7)
+        self.renew()
+
+    @cases(change=BOOL)
+    def test_evidence_changed_after_write(self, change):
+        valid = gate.receipt(C)
+        fault = (stub("candidate", [C, C, ALT]) if change else
+                stub("receipt", [valid, valid, (FAIL, None)]))
+        self.stop(fault, fault_at("withdraw"))
+        self.states(OK, WAIT)
+
+    def test_paginated_report(self):
+        normal = dict(user=OWNER, body="ordinary")
+        for first, second, expected in ((0, 1, OK), (1, 0, OK), (1, 1, WAIT)):
+            self.data[NOTES] = [normal] * (100 - first) + [self.report] * first
+            self.data[NOTES + "&page=2"] = [self.report] * second
+            self.eq(gate.receipt(C)[0], expected)
+
+    def scan_revoke(self, code, *fixtures):
+        self.scan(code, *fixtures)
+        self.neutral()
+
+    def test_ineligible_peer(self):
+        other = dict(self.other, head=dict(self.pr["head"], ref="main"))
+        self.rescan(self.routes({"/pulls/8": other, PULLS: [other]}), code=0, times=2)
+        self.rebound()
+
+    @cases(state=(OK, FAIL, None))
+    def test_draft_timeout(self, state):
+        self.reset(state)
+        draft = dict(self.other, draft=True)
+        routes = {"/pulls/8": repeat(TimeoutError), PULLS: repeat([draft])}
+        with replies(routes) as calls:
+            gate.main()
+            gate.main()
+        self.assertGreaterEqual(sum(call.args == (PULLS,) for call in calls.call_args_list), 4)
+        self.neutral(expected=state == OK)
+
+    def test_draft_fallback_matches_binding(self):
+        draft = dict(self.pr, draft=True)
+        self.seed()
+        for change in (dict(number=8), dict(head=dict(draft["head"], sha="f" * 40)),
+                dict(base=dict(draft["base"], sha="e" * 40))):
+            with self.case(change=change):
+                lists = iter([[draft], [dict(draft, **change)]])
+                self.stop(replies({DETAIL: repeat(TimeoutError), PULLS: lists}))
+                self.idle()
+
+    def test_ineligible_trust(self):
+        self.pr["draft"] = True
+        for records in ([], [saved(FAIL, OWNER)], [saved(writer=dict(WRITER, id=5))],
+                [saved(target_url="other")]):
+            self.rows[:] = records
+            self.scan(0)
+        self.seed()
+        self.stale_run()
+        self.idle()
+
+    def test_switch_retires_original_only(self):
+        self.seed()
+
+        def move():
+            self.pr["head"]["sha"] = TIP
+            return DEFAULT
+
+        self.scan_revoke(1, read_once(DETAIL, 2, move))
+        self.pr["head"]["sha"] = HEAD
+        self.renew()
+
+    def test_owner_change(self):
+        for changed in ([], [dict(self.pr, draft=True)], [self.moved()]):
+            with self.scenario(OK, change=changed):
+                self.stop(read_once(PULLS, 2, changed))
+                self.rebound()
+
+    @cases(initial=OK, listed_draft=BOOL)
+    def test_draft_other_pr(self, listed_draft):
+        listed = dict(self.other, draft=listed_draft)
+        current = dict(listed, draft=not listed_draft)
+        self.scan_revoke(int(not listed_draft), self.routes({"/pulls/8": current, PULLS: [listed]}))
+
+    def test_moved_draft_keeps_shared_head_visible(self):
+        self.seed()
+        first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
+        data = {"/pulls/8": self.moved(draft=True, number=8), "/pulls/9": other,
+                log_of(TIP): [], PULLS: [first, other]}
+        self.scan_revoke(0, self.routes(data))
+
+    def test_retire_after_return(self):
+        self.seed()
+        moved = self.moved(number=8, merge_commit_sha=MOVED.merge)
+        details = iter([moved, moved, self.other])
+        self.scan_revoke(1, self.routes({PULLS: [self.other]}), replies({"/pulls/8": details}))
+
+    def racing(self, competing=None, *, lost=False, state=OK, advance=None):
+        def post(route, req=None):
+            first = req and req.get("state") == state and not self.sent
+            if first and competing:
+                self.rows.insert(0, competing.copy())
+            result = self.github(route, req)
+            if self.sent and (advance == "post" and first or advance == route):
+                self.reset_base("d" * 40)
+            if first and lost:
+                if isinstance(lost, str):
+                    return {"id": result["id"]} if lost == "partial" else {}
+                raise TimeoutError
+            return result
+
+        return stub("call", post)
+
+    @cases(prior=(C, ALT, PEER), lost=(True, False))
+    def test_racing_renewal_invalidates_stale_failure(self, prior, lost):
+        self.early(True)
+        self.stop(self.racing(renewal(id=44, key=prior), lost=lost, state=FAIL))
+        self.renewed()
+        self.replays()
+
+    def reset_base(self, base=BASE):
+        self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = base
+
+    @cases(advance=("post", "graphql"), lost=(False, True, "partial", "empty"),
+           turn=(4, 5, 6, 99), bad=(TimeoutError, [], None, [{}], [dict(context=gate.CONTEXT, id=7)], "old", "partial"))
+    def test_withdraw_after_main_moves(self, advance, lost, turn, bad):
+        self.reset_base()
+        if bad == "partial":
+            bad = [dict(context=gate.CONTEXT, state=OK, creator=WRITER, id=1)]
+        if bad == "old":
+            self.seed(WAIT, id=10)
+            bad = self.rows.copy()
+        race = self.racing(renewal(id=44) if lost else None, lost=lost, advance=advance)
+        self.stop(race, read_once(LOG, turn, bad))
+        self.renewed()
+
+    @cases(lost=BOOL)
+    def test_empty_reads_after_post(self, lost):
+        self.reset_base()
+        reads = chain(repeat(DEFAULT, 3), [[], []], repeat(DEFAULT))
+        self.stop(self.racing(lost=lost, advance="post"), replies({LOG: reads}))
+        self.renewed()
+
+    @cases(writer=(OWNER, WRITER), lost=BOOL)
+    def test_concurrent_failure_wins(self, writer, lost):
+        self.stop(self.racing(saved(FAIL, writer, id=44), lost=lost))
+        self.states(OK, FAIL)
+        self.one_of("local", "blocked")
+
+    @cases(lost=(True, "partial", "empty"))
+    def test_pending_race(self, lost):
+        race = self.racing(saved(FAIL, id=44), lost=lost, state=WAIT)
+        self.stop(race, self.routes({NOTES: []}), fault_at("withdraw"))
+        self.states(WAIT, FAIL)
+
+    def test_renewal_race(self):
+        self.done()
+        self.stop(self.racing(renewal(LATE, id=44)))
+        self.renewed()
+        self.unchanged()
+
+    def test_unconfirmed_binding(self):
+        moved = self.moved(mergeable=None, merge_commit_sha=MOVED.merge)
+        self.scan_revoke(1, self.details_at(DEFAULT, then=moved))
+        self.switch()
+        self.renew(gate.candidate(7))
+
+    @cases(merge=(None, C.merge))
+    def test_withdrawal_recovers_candidate(self, merge):
+        unknown = dict(self.pr, mergeable=None, merge_commit_sha=merge)
+        self.stop(self.details_at(unknown))
+        self.marked()
+        self.replays()
+
+    def test_error_then_move_needs_review(self):
+        def move():
+            self.pr["head"]["sha"] = TIP
+
+        self.scan_revoke(1, fault_at("receipt", move))
+        self.pr["head"]["sha"] = HEAD
+        new = self.switch()
+        self.early()
+        self.renew(new)
+        self.replays()
+
+    def timeline_event(self, when=CUTOFF):
+        self.timeline["timelineItems"]["nodes"] = [dict(createdAt=when)]
+
+    def force_push(self, target):
+        self.timeline["lastForce"]["nodes"] = [dict(createdAt=CUTOFF, afterCommit=target)]
+
+    def test_timeline_switch(self):
+        self.fresh(when=EARLY)
+        self.timeline_event()
+        self.expect(WAIT)
+        self.stale_failure()
+
+    @cases(target=(None, dict(oid=TIP)), prior=(OK, WAIT, None), finding=BOOL)
+    def test_force_then_advance(self, target, prior, finding):
+        self.seed(prior, renew=prior == WAIT, created_at=EARLY)
+        self.force_push(target)
+        self.timeline_event(at("14:01:00"))
+        self.done(findings=finding, when=at("14:05:00"))
+        self.renew()
+        self.still(at("14:11:00"))
+        self.fresh()
+        self.unchanged()
+
+    def test_return_marker_precedes_first_available_summary(self):
+        self.force_push(dict(oid=BASE))
+        self.timeline_event()
+        for reports, change in (([], {}), ([self.report] * 2, {}), ([], dict(potentialMergeCommit=None)),
+                ([dict(self.report, performed_via_github_app=None)], {})):
+            with self.scenario(count=len(reports), change=change):
+                with self.routes({NOTES: reports}), override(self.timeline, change):
+                    self.expect(WAIT)
+                    self.marked()
+                    self.still(at("14:10:00"))
+                self.fresh(when=at("14:15:00"))
+                self.eq(len(self.sent), 2)
+
+    @cases(lost=(False, True, "partial"), block=BOOL, gap=((), (DEFAULT,)))
+    def test_delayed_success(self, lost, block, gap):
+        self.reset_base()
+        self.seed(WAIT, id=22)
+        race = self.racing(saved(FAIL, id=44) if block else None, lost=lost, advance="post")
+        stale = self.rows.copy()
+        reads = chain(repeat(DEFAULT, 3), [stale]*2, gap, [stale]*3, repeat(DEFAULT))
+        with mocked("sleep"):
+            self.stop(race, replies({LOG: reads}))
+        self.states(OK, FAIL if block else WAIT)
+
+    @cases(prior=(OK, WAIT, None), slow=(0, 1.5, 2))
+    def test_late_deep(self, prior, slow):
+        self.reset_base()
+        self.seed(prior, writer=OWNER, id=22)
+        lead = prior != OK
+        count = {0: 200, 1.5: 400, 2: 500}[slow] if lead else 1200
+        noise = [dict(context=str(i)) for i in range(count)]
+        old = noise + self.rows if lead else self.rows + noise
+        lag = repeat(True, 8)
+        now = reads = 0
+
+        def tick(delay):
+            nonlocal now
+            now = min(gate.deadline, now + delay)
+            if now >= gate.deadline:
+                raise TimeoutError
+
+        with self.racing(lost=True, advance="post") as post:
+            def api(route, req):
+                nonlocal reads
+                if slow:
+                    delay = 3 if slow == 1.5 and self.sent else slow
+                    tick(30 if req and req.get("state") == OK else delay)
+                if LOG not in route:
+                    return post(route, req)
+                if self.sent and route.endswith(LOG):
+                    reads += 1
+                    if slow and reads <= 2:
+                        tick(30 - delay)
+                        raise TimeoutError
+                    if not slow and lead and reads == 1:
+                        gate.remaining = 0
+                        raise TimeoutError
+                    self.visible = not next(lag, False)
+                return (self.rows[:1] + old if self.visible else old)[self.page(route)]
+
+            self.visible = False
+            self.stop(self.meter(api), stub("monotonic", lambda: now), stub("sleep", tick))
+        if slow:
+            self.excludes(OK, [s["state"] for s in self.sent])
+        else:
+            self.states(OK, WAIT)
+
+    @cases(writer=(OWNER, WRITER), lost=(True, False))
+    def test_other_success(self, writer, lost):
+        with mocked("RUN", "#run-" + "f" * 32):
+            peer = saved(writer=writer, id=9)
+
+        def race(route, req=None):
+            result = self.github(route, req)
+            if req and req.get("state") == OK:
+                self.rows.insert(0, peer)
+                if lost:
+                    raise TimeoutError
+            return result
+
+        self.scan(0, stub("call", race))
+        self.single(OK)
+        self.eq(self.rows[0], peer)
+
+    @cases(timeout=(0, 1, 2))
+    def test_protect_undo(self, timeout):
+        now = reads = bases = 0
+
+        def api(route, req):
+            nonlocal now, reads, bases
+            if self.sent:
+                reads += route.endswith(LOG)
+                bases += MAIN in route
+                if not timeout and reads == 1 and LOG in route:
+                    return [dict(context=route)] * 100
+                if timeout and reads < 2:
+                    now = min(now + 30, gate.deadline)
+                if now >= gate.deadline or timeout and bases >= timeout and MAIN in route:
+                    raise TimeoutError
+            return self.github(route, req)
+
+        with stub("monotonic", lambda: now), mocked("deadline", 175 if timeout == 2 else 70), \
+                mocked("remaining", 90), self.meter(api), self.raises((ValueError, TimeoutError)):
+            self.expect()
+        self.states(OK, WAIT)
+
+    def test_undo_request_timeout(self):
+        with self.racing(advance="post") as post:
+            faults = iter([True, False])
+            def drop(route, req=None):
+                if req and req.get("state") == WAIT and next(faults):
+                    raise TimeoutError
+                return post(route, req)
+            self.stop(stub("call", drop))
+        self.pending()
+
+    @cases(batch=BOOL)
+    def test_force_then_interrupted_first_scan(self, batch):
+        self.force_push(dict(oid=TIP))
+        if batch:
+            self.long_history()
+            self.stop()
+        else:
+            self.stop(fault_at("verify_tree"))
+        self.rows[0]["created_at"] = at("14:10:00")
+        self.done(when=at("14:05:00"), findings=True)
+        self.expect(WAIT if batch else "unchanged")
+        self.fresh()
+        self.unchanged()
+        with self.routes({NOTES: []}):
+            self.pending_result()
+        self.expect()
+
+    def test_post_timeout_with_unavailable_details(self):
+        self.stop(replies({DETAIL: chain([DEFAULT] * 2, repeat(TimeoutError)),
+                PULLS: chain([DEFAULT] * 2, repeat(TimeoutError))}))
+        self.states(OK, WAIT)
+
+    def test_force_to_head(self):
+        self.force_push(dict(oid=HEAD))
+        self.done(when=at("13:59:59"))
+        self.pending_result()
+        self.fresh()
+
+    def test_combined_cutoff(self):
+        self.rows.append(renewal(LATE))
+        self.timeline_event()
+        self.ignored()
+        self.fresh(when=at("16:00:01"))
+
+    @cases(renewed=BOOL)
+    def test_graphql_unknown_preserves_renewal(self, renewed):
+        self.reset(WAIT if renewed else OK, renew=renewed, created_at=CUTOFF)
+        self.done()
+        self.scan(0, override(self.timeline, potentialMergeCommit=None), times=2)
+        self.eq(self.sent, [] if renewed else [C.status(WAIT)])
+        self.expect()
+
+    def test_api_conflict_keeps_renewal(self):
+        self.rescan(override(self.timeline, potentialMergeCommit=dict(oid="f" * 40)), times=2)
+        self.rebound()
+
+    @cases(change=(dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
+            dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
+            dict(potentialMergeCommit=dict(oid="f" * 40)),
+            *({field: dict(nodes=nodes)} for field in ("timelineItems", "lastForce")
+            for nodes in (None, [None])),
+            dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))))
+    def test_require_complete_pr_timeline(self, change):
+        with override(self.timeline, change):
+            self.seed()
+            gate.main()
+            self.pending()
+
+    def after_renewal(self):
+        marker = renewal()
+        self.rows.append(marker)
+        self.done()
+        return marker
+
+    def test_unconfirmed_detail(self):
+        self.after_renewal()
+        unknown = dict(self.pr, **UNCONFIRMED)
+        for _ in range(2):
+            self.stop(self.details_at(unknown))
+        self.idle()
+        self.expect()
+
+    def test_unconfirmed_switch(self):
+        marker = self.after_renewal()
+        self.stop(override(self.pr, UNCONFIRMED), times=2)
+        self.idle()
+        self.expect()
+        self.rows[:] = [marker]
+        self.renew(self.switch())
+
+    def test_round_trip_invalidates_renewal(self):
+        self.after_renewal()
+        self.stop(stub("candidate", [C, ALT]))
+        self.marked()
+        self.still(LATE)
+
+    @cases(conflict_at=(1, 2, 3))
+    def test_list_glitch(self, conflict_at):
+        self.after_renewal()
+        self.stop(read_once(PULLS, conflict_at, [self.alternate]))
+        self.pending()
+        self.excludes(C.status(WAIT, renew=True), self.sent)
+        self.expect()
+
+    def test_unstable_list(self):
+        self.rows.append(renewal())
+        for _ in range(3):
+            self.stop(replies({PULLS: cycle(([self.alternate], DEFAULT))}))
+        self.true(len(self.sent) <= 1)
+        self.excludes(C.status(WAIT, renew=True), self.sent)
+
+    @cases(prior=(OK, FAIL, None))
+    def test_list_timeout_uses_issues_to_revoke(self, prior):
+        self.reset(prior)
+        issues = [dict(number=3), dict(number=7, pull_request=dict(url="unused"))]
+        self.stop(replies({PULLS: repeat(TimeoutError), ISSUES: repeat(issues)}), times=2)
+        self.neutral(expected=prior != FAIL)
+
+    def test_deletion_race(self):
+        def delete(c, prior=None, **kwargs):
+            self.data[NOTES] = []
+            return True
+
+        self.rescan(stub("unique_head", delete))
+        self.single(WAIT)
+
+    @cases(issues=BOOL, missing=(True, False))
+    def test_move_from_unknown(self, issues, missing):
+        moved = self.moved()
+        first = dict(self.pr, **(UNKNOWN if missing else {}))
+        routes = {PULLS: repeat(TimeoutError if issues else [first]),
+                ISSUES: repeat([dict(number=7, pull_request=True)]),
+                DETAIL: chain([first], repeat(moved))}
+        self.scan_revoke(1, replies(routes))
+        self.renew(self.switch())
+
+    def move_case(self, path, expected, *, prior=OK, binding=PEER_MOVED, state=OK,
+            missing=False, unavailable=False):
+        merge = UNKNOWN if missing else dict(merge_commit_sha=MOVED.merge)
+        moved = self.moved(**merge)
+        listed = dict(self.pr, draft=path not in ("ready", "withdraw"))
+        other = dict(listed, number=9)
+        timeout = prior == "timeout"
+        self.reset(None if timeout else prior)
+        latest = [saved(state, renew=state == WAIT, key=binding)]
+        routes = {LOG: repeat(TimeoutError)} if timeout else {}
+        if path == "issues":
+            routes[PULLS] = repeat(TimeoutError)
+            routes[DETAIL] = chain([listed], repeat(DEFAULT))
+        elif path == "withdraw":
+            snapshots = [listed, listed]
+            routes[DETAIL] = chain(repeat(snapshots.pop, 2), repeat(TimeoutError if unavailable else DEFAULT))
+            routes[NOTES] = repeat(TimeoutError)
+            routes[PULLS] = repeat(lambda: DEFAULT if snapshots else [moved])
+        data = {PULLS: [other, listed] if path == "shared" else [listed],
+                "/pulls/9": other, DETAIL: moved,
+                ISSUES: [dict(number=7, pull_request=dict(url="unused"))]}
+        tracking = self.track({TIP: latest}, post_id=55)
+        with self.routes(data), replies(routes), tracking as posts:
+            result = gate.main()
+        self.neutral(expected=prior == OK)
+        self.eq(posts[TIP], expected)
+        self.eq(result, int(path in ("ready", "issues", "withdraw") or timeout))
+
+    @cases(path=("ready", "draft", "shared", "issues", "withdraw"),
+           state=(OK, FAIL), binding=(PEER_MOVED, MOVED))
+    def test_move_retires_both_sources(self, path, state, binding):
+        pending = unbound(TIP) if binding == PEER_MOVED else MOVED.status(WAIT)
+        self.move_case(path, [pending] if state == OK else [], binding=binding, state=state)
+
+    def test_listing_cannot_confirm_new_head(self):
+        self.move_case("withdraw", [], unavailable=True)
+
+    @cases(path=("draft", "shared", "issues"), prior=(None, FAIL, "timeout"))
+    def test_moved_draft_no_success(self, path, prior):
+        self.move_case(path, [unbound(TIP)], prior=prior)
+
+    @cases(path=("ready", "draft", "issues", "withdraw"))
+    def test_moved_head_renewal(self, path):
+        self.move_case(path, [], binding=MOVED, state=WAIT, missing=True)
+        self.move_case(path, [MOVED.status(WAIT)], binding=MOVED, missing=True)
+
+    @cases(prior=(None, FAIL, "timeout"), state=(OK, FAIL), draft=BOOL)
+    def test_move_after_error(self, prior, state, draft):
+        middle, final = TIP, "f" * 40
+        other = Candidate(8, BASE, final, C.merge)
+        records = {middle: [saved(FAIL, OWNER)] if prior == FAIL else [],
+                final: [saved(state, key=other)]}
+        change = UNKNOWN if draft else {}
+        first, last = (self.pr_at(head, **change) for head in (middle, final))
+        routes = {DETAIL: chain(repeat(first, 1 if draft else 3), repeat(last))}
+        if prior == "timeout":
+            routes[log_of(middle)] = repeat(TimeoutError)
+        listing = self.routes({PULLS: [dict(self.pr, draft=draft)]})
+        with listing, replies(routes), self.track(records) as posts:
+            self.scan(int(not draft or prior == "timeout"))
+        self.eq(posts[final], [unbound(final)] if state == OK else [])
+        self.eq(posts[middle], [] if prior else [unbound(middle)])
+
+    def test_unstable_source_limit(self):
+        calls = 0
+
+        def moving(path):
+            nonlocal calls
+            if path == DETAIL:
+                calls += 1
+                self.true(calls < 12)
+                return self.pr_at(f"{calls:040x}")
+            if path.startswith("/commits/"):
+                return [saved(FAIL, OWNER)]
+            raise AssertionError(path)
+
+        with stub("read", moving), self.raises(ValueError):
+            gate.retire(self.pr)
+        self.true(3 <= calls < 12)
+        self.idle()
+
+    @cases(turn=(2, 3), state=(OK, WAIT, FAIL))
+    def test_confirmation_tracks_replacement(self, turn, state):
+        head = TIP
+        moved = self.pr_at(head, merge_commit_sha=MOVED.merge)
+        changed = dict(moved, merge_commit_sha="1" * 40)
+        latest = [saved(state, renew=state == WAIT, key=MOVED, created_at=NOON)]
+        details = self.details_at(*repeat(DEFAULT, turn - 1), changed, then=moved)
+        with details, self.track({head: latest}, post_id=88) as posts:
+            self.stop()
+        self.eq(self.sent[-1], PENDING)
+        self.eq(posts[head], [] if state == FAIL else [unbound(head)])
+
+    @contextmanager
+    def stale(self, draft=False, *, missing=False, failed_by=None):
+        pr = self.moved(draft=draft)
+        status = log_of(TIP)
+        data = {PULLS: [pr]}
+        if failed_by:
+            data[DETAIL] = pr
+            data[status] = [saved(FAIL, failed_by)]
+        elif not missing:
+            data[status] = []
+        with self.routes(data), override(self.past, headRefOid=TIP):
+            yield pr
+
+    def transient_head(self, path, original):
+        records = {}
+        if path in ("history", "roundtrip"):
+            old = Candidate(7, BASE, "9" * 40, C.merge)
+            self.past["commits"] = page_of([dict(commit=dict(oid=old.head))])
+            records[old.head] = [saved(key=old)]
+        details = {"roundtrip": [self.alternate] + [self.pr] * 4,
+                "unknown": [dict(self.pr, **UNKNOWN)],
+                "withdraw": [self.pr] * 2, "confirm": []}.get(path, [self.pr])
+        with self.details_at(*details, then=original), self.track(records, post_id=44):
+            if path == "confirm":
+                gate.withdraw(original, gate.listed_key(original), switched=True, rechecked=C)
+                return
+            self.stop()
+            if records:
+                self.eq(gate.read(log_of(old.head))[0]["state"], WAIT)
+
+    @cases(path=("history", "roundtrip", "initial", "withdraw", "confirm", "unknown"),
+           prior=(None, OK, WAIT, FAIL, "other"))
+    def test_remember_transient_head(self, path, prior):
+        if path == "roundtrip" and prior not in (OK, WAIT):
+            return
+        self.restore_sha()
+        if prior == "other":
+            self.reset(OK, key=PEER)
+        else:
+            self.reset(prior)
+        writer = OWNER if path == "confirm" else None
+        with self.stale(failed_by=writer) as original, override(self.past):
+            self.transient_head(path, original)
+        if prior in (FAIL, "other"):
+            self.idle()
+            return
+        self.neutral()
+        new = C if path == "roundtrip" else self.switch()
+        self.after_switch(new)
+
+    @cases(turn=range(1, 5), prior=(OK, WAIT))
+    def test_return_switch(self, turn, prior):
+        self.reset(prior, renew=prior == WAIT, created_at=NOON)
+        self.scan_revoke(1, self.stale(), read_once(DETAIL, turn, self.alternate))
+        self.early()
+        self.renew()
+
+    @cases(case=((False, True, {}), (True, True, {}), (True, False, {}),
+            (True, False, dict(mergeable=None)), (True, False, UNKNOWN)), findings=BOOL)
+    def test_stale_replacement(self, case, findings):
+        draft, moved, change = case
+        self.restore_sha()
+        self.reset()
+        listing = self.routes({PULLS: [dict(self.pr, draft=True)]})
+        with override(self.pr, change), self.stale(draft) if moved else listing:
+            self.scan(int(not draft), times=2)
+        new = self.switch()
+        self.early(findings)
+        self.scan(0)
+        self.eq(self.sent, [PENDING, new.status(WAIT, renew=True)])
+        self.late_summary()
+
+    def test_replacement_error(self):
+        self.stop(self.stale(missing=True))
+        self.rebound()
+
+    def test_ignore_ineligible_replacement(self):
+        with self.stale(draft=True):
+            for change in (dict(draft=True), dict(user=dict(OWNER, id=4))):
+                self.scan(0, override(self.pr, change))
+        self.idle()
+
+    def test_security_sha(self):
+        for sha in ("", HEAD[:7], None, "z" * 40, OMITTED, BASE):
+            self.bad_security(with_field(CLEAN, "commit_sha", sha))
+
+    def test_restore_withdrawn(self):
+        self.seed()
+        gate.withdraw(self.pr)
+        self.last(WAIT)
+        self.rows[0]["created_at"] = CUTOFF
+        self.fresh()
+
+    def test_no_write_when_inputs_change(self):
+        other = Candidate(7, BASE, HEAD, "e" * 40)
+        for name, responses in [("candidate", [C, other]), ("receipt", [gate.receipt(C), (WAIT, None)]),
+                ("history", [[], [saved(FAIL, OWNER)]])]:
+            with stub(name, responses), self.raises(ValueError):
+                gate.reconcile(7, HEAD)
+        self.idle()
